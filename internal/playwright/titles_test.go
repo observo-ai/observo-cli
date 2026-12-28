@@ -106,9 +106,9 @@ func TestCheckPreconditionTitles(t *testing.T) {
 	reordered := append([]PreconditionOccurrence(nil), matching...)
 	reordered[1], reordered[2] = occ("P1.1", "P1.1 Refresh session", false), occ("P1.2", "P1.2 Open sign-in", false)
 	got := CheckPreconditionTitles(reordered, checkSnapshot)
-	want := GroupMismatch{Group: "P1", First: TitleMismatch{Path: "P1.1", Title: "P1.1 Refresh session", Want: "Open sign-in"}, Mismatches: 2}
-	if len(got) != 1 || got[0] != want {
-		t.Errorf("reordered: %+v, want [%+v]", got, want)
+	want := GroupMismatch{Group: "P1", First: TitleMismatch{Path: "P1.1", Title: "P1.1 Refresh session", Want: "Open sign-in"}}
+	if len(got) != 1 || got[0].Group != want.Group || got[0].First != want.First || strings.Join(got[0].StepPaths, ",") != "P1.1,P1.2" {
+		t.Errorf("reordered: %+v, want [%+v] with step paths P1.1,P1.2", got, want)
 	}
 
 	missing := append(append([]PreconditionOccurrence(nil), matching...), occ("P2.2", "P2.2 Pay", false))
@@ -119,7 +119,7 @@ func TestCheckPreconditionTitles(t *testing.T) {
 
 	notAGroup := []PreconditionOccurrence{occ("P1.1", "P1.1 Open sign-in", true), occ("P1.1.1", "P1.1.1 x", false)}
 	got = CheckPreconditionTitles(notAGroup, checkSnapshot)
-	if len(got) != 1 || !got[0].First.NotAGroup || got[0].Mismatches != 2 {
+	if len(got) != 1 || !got[0].First.NotAGroup || strings.Join(got[0].StepPaths, ",") != "P1.1.1" {
 		t.Errorf("a wrapper where the snapshot has a step: %+v", got)
 	}
 
@@ -158,5 +158,18 @@ func TestPlanSteps_RecordsOccurrences(t *testing.T) {
 	}
 	if got := PlanStepsByNumber([]TestStep{{Title: "P1 x"}}); len(got.Occurrences) != 0 {
 		t.Errorf("--no-precondition-paths records none: %+v", got.Occurrences)
+	}
+}
+
+// A helper run twice is one set of steps: its wrapper is not a step, and a
+// step that differs both times is one path.
+func TestCheckPreconditionTitles_StepPathsAreDistinctSteps(t *testing.T) {
+	twice := []PreconditionOccurrence{
+		occ("P1", "P1 Log on", true), occ("P1.1", "P1.1 Open sign-in", false), occ("P1.2", "P1.2 Refresh", false),
+		occ("P1", "P1 Log on", true), occ("P1.1", "P1.1 Open sign-in", false), occ("P1.2", "P1.2 Refresh", false),
+	}
+	got := CheckPreconditionTitles(twice, checkSnapshot)
+	if len(got) != 1 || got[0].First.Path != "P1" || strings.Join(got[0].StepPaths, ",") != "P1.2" {
+		t.Errorf("got %+v, want P1 first, step paths [P1.2]", got)
 	}
 }

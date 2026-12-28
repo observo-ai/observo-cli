@@ -2,8 +2,10 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 )
 
 // Run is the subset of the Observo TestRun shape the CLI needs.
@@ -120,4 +122,50 @@ func (c *Client) UpdateRun(ctx context.Context, req UpdateRunRequest) (*Run, err
 		return nil, err
 	}
 	return &resp.Run, nil
+}
+
+// ErrRunNotFound: no run of the project has the run key asked for.
+var ErrRunNotFound = errors.New("run not found")
+
+type listRunsPage struct {
+	Runs          []Run  `json:"runs"`
+	NextPageToken string `json:"next_page_token"`
+}
+
+// ResolveRunID turns a run reference into the run's UUID: a UUID is returned
+// as it is (no call); a run key (RUN-42) is looked up among the project's
+// runs with ListTestRuns' search filter (a substring match over run name and
+// run_key, so the key is then matched exactly), following next_page_token.
+// For the routes that take only a run UUID, such as GetTestRunCase.
+func (c *Client) ResolveRunID(ctx context.Context, projectRef, runRef string) (string, error) {
+	if runRef == "" {
+		return "", errors.New("ResolveRunID: run reference required")
+	}
+	if isUUID(runRef) {
+		return runRef, nil
+	}
+	if projectRef == "" {
+		return "", errors.New("ResolveRunID: project_id required to resolve a run key")
+	}
+	token := ""
+	for page := 0; page < 50; page++ {
+		q := url.Values{"search": {runRef}}
+		if token != "" {
+			q.Set("page_token", token)
+		}
+		var resp listRunsPage
+		if err := c.DoJSON(ctx, "GET", "/api/projects/"+url.PathEscape(projectRef)+"/runs?"+q.Encode(), nil, &resp); err != nil {
+			return "", fmt.Errorf("list runs (for run key resolution): %w", err)
+		}
+		for _, r := range resp.Runs {
+			if strings.EqualFold(r.RunKey, runRef) && r.ID != "" {
+				return r.ID, nil
+			}
+		}
+		if resp.NextPageToken == "" || resp.NextPageToken == token {
+			break
+		}
+		token = resp.NextPageToken
+	}
+	return "", fmt.Errorf("%w: run_key %q in project %s", ErrRunNotFound, runRef, projectRef)
 }

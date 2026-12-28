@@ -250,7 +250,13 @@ export async function loginAndToken(page) {
   Other groups are sent as usual. A group the run case does not have at all
   is left to the server, which reports each path as unknown. If the run
   case's precondition steps cannot be read (for example, a parametrized
-  case), none of its P-steps is sent, with a warning.
+  case), none of its P-steps is sent, with a warning. The read needs the
+  run's UUID: the import takes it from the server's answer to the case
+  status update, or, when `--run` is a run key and that update failed,
+  looks the key up once among the project's runs.
+- Warnings quote text written in the dashboard, so terminal control
+  sequences (escape sequences, other control characters) are removed from
+  everything a warning quotes.
 - `--no-precondition-title-check` turns the check off and sends by path
   alone. Use it if your P-step titles differ from the step texts on
   purpose.

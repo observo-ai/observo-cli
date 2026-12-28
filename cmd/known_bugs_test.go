@@ -36,12 +36,12 @@ func (s *knownBugServer) handler() http.Handler {
 				_, _ = w.Write([]byte(`{}`))
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"run_case": map[string]any{"id": "rc-" + code}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"run_case": map[string]any{"id": "rc-" + code, "run_id": testRunUUID}})
 		case r.Method == "GET" && strings.Contains(r.URL.Path, "/cases/"):
 			// The run case read the P-step title check makes (OB-1159): a
 			// case with no step groups, so there is nothing to check.
 			code := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
-			_ = json.NewEncoder(w).Encode(map[string]any{"run_case": map[string]any{"id": "rc-" + code}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"run_case": map[string]any{"id": "rc-" + code, "run_id": testRunUUID}})
 		case r.Method == "POST" && r.URL.Path == "/api/integrations/jira/issue/link":
 			var b map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&b)

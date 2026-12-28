@@ -913,12 +913,31 @@ func (m *mockServer) handler(t *testing.T, behavior func(c mockCall) (status int
 		if behavior != nil {
 			status, resp = behavior(call)
 		}
+		// A case PATCH answers its run case, as the server does: with the
+		// run's UUID, which the P-step title check (OB-1159) reads by.
+		if m, ok := resp.(map[string]any); ok && len(m) == 0 && status == http.StatusOK {
+			resp = caseRunCaseOr(call.Method, call.Path, m)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		if resp != nil {
 			_ = json.NewEncoder(w).Encode(resp)
 		}
 	})
+}
+
+// testRunUUID is the run UUID the mock servers answer for RUN-42.
+const testRunUUID = "8f14e45f-ceea-467a-9575-ef0a0e2d3c11"
+
+// caseRunCaseOr is the run case a case-status PATCH
+// (PATCH /api/runs/{run}/cases/{code}) answers, or fallback for any other
+// request.
+func caseRunCaseOr(method, path string, fallback any) any {
+	parts := strings.Split(strings.TrimPrefix(path, "/api/runs/"), "/")
+	if method != "PATCH" || !strings.HasPrefix(path, "/api/runs/") || len(parts) != 3 || parts[1] != "cases" {
+		return fallback
+	}
+	return map[string]any{"run_case": map[string]any{"id": "rc-" + parts[2], "run_id": testRunUUID}}
 }
 
 func (m *mockServer) Calls() []mockCall {

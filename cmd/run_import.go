@@ -270,6 +270,7 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 	stderr := cmd.ErrOrStderr()
 	ctx := context.Background()
 	var pSteps preconditionStepState
+	var runUUID runUUIDState
 	var bugTally knownBugTally
 	var pendingBugs pendingBugs
 	extractOnlyBugs := false
@@ -327,9 +328,9 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 		}
 		summary.ResolvedCases++
 		status := playwright.MapStatus(final.Status)
-		// The run the snapshot read is addressed by (OB-1159): the server
-		// reads it by run UUID only, which the case PATCH answers with.
-		snapshotRun := runID
+		// The run UUID the case PATCH answered (OB-1159): the snapshot read
+		// takes a run UUID only, while every write here takes --run as given.
+		caseRunID := ""
 
 		// PATCH case status first so subsequent attachment uploads can
 		// scope to a run-case row that the server now knows about.
@@ -351,9 +352,7 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 				// case already attached and reject is on something else.
 				// No status was written, so no known bug is recorded.
 			} else {
-				if rc.RunID != "" {
-					snapshotRun = rc.RunID
-				}
+				caseRunID = rc.RunID
 				// Known bugs (OB-1163): attached after the walk, on the
 				// status the run case ends at (two specs can share a code).
 				pendingBugs.record(code, rc.ID, status, knownbugs.FromAnnotations(specAnnotations(spec, final)))
@@ -438,7 +437,7 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 			}
 			precondition := plan.Precondition
 			if len(precondition) > 0 && !riNoPTitles {
-				precondition = checkPreconditionTitles(ctx, client, stderr, snapshotRun, code, plan, redact, &summary, &pSteps)
+				precondition = checkPreconditionTitles(ctx, client, stderr, runUUID.forCase(ctx, client, stderr, &summary, redact, projectID, runID, caseRunID), code, plan, redact, &summary, &pSteps)
 			}
 			for _, step := range precondition {
 				if importPreconditionStep(ctx, client, stderr, runID, code, step, redact, &summary, &pSteps) &&
@@ -909,7 +908,8 @@ func checkPreconditionTitles(
 	ctx context.Context,
 	client *api.Client,
 	stderr io.Writer,
-	runRef, code string,
+	run runRef,
+	code string,
 	plan playwright.StepPlan,
 	redact *playwright.Redactor,
 	summary *importSummary,
@@ -932,7 +932,14 @@ func checkPreconditionTitles(
 		// Nothing is sent by path to this server; the import counts them.
 		return plan.Precondition
 	}
-	rows, err := client.GetRunCasePreconditionSteps(ctx, runRef, code)
+	if run.err != nil {
+		summary.PreconditionStepsTitleSkipped += len(plan.Precondition)
+		warnf(stderr, summary, redact, code,
+			"--run %s is a run key, and the run UUID needed to read the run case's precondition steps (to check the P-step titles) is unknown: %s; so none of its %d P-step result(s) is sent",
+			summary.Run, playwright.FirstLine(run.err.Error()), len(plan.Precondition))
+		return nil
+	}
+	rows, err := client.GetRunCasePreconditionSteps(ctx, run.id, code)
 	if err != nil {
 		summary.PreconditionStepsTitleSkipped += len(plan.Precondition)
 		warnf(stderr, summary, redact, code,
@@ -953,8 +960,10 @@ func checkPreconditionTitles(
 		skip[m.Group] = true
 	}
 	inGroup := map[string]int{}
+	sendable := map[string]bool{}
 	kept := make([]playwright.PreconditionStepResult, 0, len(plan.Precondition))
 	for _, p := range plan.Precondition {
+		sendable[p.Path] = true
 		if g := playwright.PreconditionGroupOf(p.Path); skip[g] {
 			inGroup[g]++
 			continue
@@ -974,12 +983,64 @@ func checkPreconditionTitles(
 		default:
 			what, args = "step %s: the test's title '%s' does not match the run case's '%s'", []any{f.Path, playwright.StripANSI(f.Title), f.Want}
 		}
-		args = append(args, m.Mismatches, m.Group, inGroup[m.Group])
+		// Counted as the withheld results are: distinct step paths that
+		// would have been sent, so the two numbers cannot contradict.
+		differ := 0
+		for _, sp := range m.StepPaths {
+			if sendable[sp] {
+				differ++
+			}
+		}
+		if differ > 0 {
+			what += fmt.Sprintf("; %d of step group %s's %d P-step result(s) differ from the run case, so none of them is sent", differ, m.Group, inGroup[m.Group])
+		} else {
+			what += fmt.Sprintf("; so none of step group %s's %d P-step result(s) is sent", m.Group, inGroup[m.Group])
+		}
 		warnf(stderr, summary, redact, code,
-			what+"; %d of its P-steps differ from the run case, so none of step group %s's %d P-step result(s) is sent. Regenerate the group's helper, or pass --no-precondition-title-check if the titles differ on purpose",
+			what+". Regenerate the group's helper, or pass --no-precondition-title-check if the titles differ on purpose",
 			args...)
 	}
 	return kept
+}
+
+// runRef is the run UUID a snapshot read is addressed by, or why there is
+// none.
+type runRef struct {
+	id  string
+	err error
+}
+
+// runUUIDState resolves --run to the run's UUID at most once per import, and
+// only when a case needs it: GetTestRunCase takes a run UUID only, and a case
+// whose status PATCH failed (or whose answer carried no run_id) has no UUID
+// of its own. The UUID the case PATCH answered is the run its writes landed
+// in, so it wins; when --run was resolved too and names another run, that is
+// said once.
+type runUUIDState struct {
+	resolved bool
+	id       string
+	err      error
+	warned   bool
+}
+
+func (st *runUUIDState) forCase(ctx context.Context, client *api.Client, stderr io.Writer, summary *importSummary, redact *playwright.Redactor, projectID, runID, caseRunID string) runRef {
+	if client == nil { // --dry-run reads nothing
+		return runRef{}
+	}
+	if caseRunID != "" {
+		if st.resolved && st.err == nil && !strings.EqualFold(st.id, caseRunID) && !st.warned {
+			st.warned = true
+			warnf(stderr, summary, redact, "",
+				"--run %s resolved to run %s, but the server wrote to run %s; the P-step titles are checked against run %s",
+				runID, st.id, caseRunID, caseRunID)
+		}
+		return runRef{id: caseRunID}
+	}
+	if !st.resolved {
+		st.resolved = true
+		st.id, st.err = client.ResolveRunID(ctx, projectID, runID)
+	}
+	return runRef{id: st.id, err: st.err}
 }
 
 // warnf records a warning in the summary and prints it. Every warning goes
@@ -991,9 +1052,12 @@ func warnf(stderr io.Writer, summary *importSummary, redact *playwright.Redactor
 	// Each text argument is cleaned and redacted as it is, BEFORE %q or any
 	// other verb rewrites it: quoting turns " into \" and a newline into
 	// \n, and a user's --redact pattern was written for the raw text.
+	// Cleaning is the colour codes (StripANSI, as before), then every other
+	// terminal control (StripControl): a warning may quote text written in
+	// the dashboard, and it is printed to a terminal (OB-1159).
 	for i, a := range args {
 		if t, ok := a.(string); ok {
-			args[i] = redact.Apply(playwright.StripANSI(t))
+			args[i] = redact.Apply(playwright.StripControl(playwright.StripANSI(t)))
 		}
 	}
 	msg := redact.Apply(fmt.Sprintf(format, args...))

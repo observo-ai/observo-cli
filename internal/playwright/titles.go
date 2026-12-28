@@ -152,9 +152,12 @@ type TitleMismatch struct {
 type GroupMismatch struct {
 	Group string // P1
 	First TitleMismatch
-	// Mismatches counts the occurrences of the group that did not match,
-	// First included.
-	Mismatches int
+	// StepPaths is the distinct paths of the group's steps (P-steps with no
+	// P-step under them) that did not match, in the order met: a step run
+	// twice is one path, and a group wrapper is not a step. What the
+	// warning counts beside the step results it withholds, which are
+	// counted the same way.
+	StepPaths []string
 }
 
 // CheckPreconditionTitles compares every P-step occurrence with the snapshot
@@ -188,6 +191,7 @@ func CheckPreconditionTitles(occs []PreconditionOccurrence, rows []SnapshotRow) 
 	}
 	var out []GroupMismatch
 	at := map[string]int{}
+	stepSeen := map[string]bool{}
 	for _, o := range occs {
 		g := PreconditionGroupOf(o.Path)
 		if !inSnapshot[g] {
@@ -197,12 +201,16 @@ func CheckPreconditionTitles(occs []PreconditionOccurrence, rows []SnapshotRow) 
 		if !ok {
 			continue
 		}
-		if i, seen := at[g]; seen {
-			out[i].Mismatches++
-			continue
+		i, seen := at[g]
+		if !seen {
+			i = len(out)
+			at[g] = i
+			out = append(out, GroupMismatch{Group: g, First: m})
 		}
-		at[g] = len(out)
-		out = append(out, GroupMismatch{Group: g, First: m, Mismatches: 1})
+		if !o.HasSteps && !stepSeen[o.Path] {
+			stepSeen[o.Path] = true
+			out[i].StepPaths = append(out[i].StepPaths, o.Path)
+		}
 	}
 	return out
 }

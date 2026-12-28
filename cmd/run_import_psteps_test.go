@@ -65,6 +65,11 @@ const noPStepResultsJSON = `{
 
 func runImportAgainst(t *testing.T, srvURL, results string) (map[string]any, string) {
 	t.Helper()
+	return runImportAgainstRun(t, srvURL, results, "RUN-42")
+}
+
+func runImportAgainstRun(t *testing.T, srvURL, results, run string) (map[string]any, string) {
+	t.Helper()
 	resetRunImportFlags()
 	resetRootFlags()
 	dir := t.TempDir()
@@ -78,7 +83,7 @@ func runImportAgainst(t *testing.T, srvURL, results string) (map[string]any, str
 	rootCmd.SetArgs([]string{
 		"--api-key", "k", "--base-url", srvURL, "--json",
 		"run", "import", "--from", "playwright",
-		"--run", "RUN-42", "--project", "proj-uuid",
+		"--run", run, "--project", "proj-uuid",
 		"--results-json", resultsPath,
 		dir,
 	})
@@ -248,7 +253,7 @@ func rawServer(t *testing.T, calls *[]string, mu *sync.Mutex) *httptest.Server {
 		*calls = append(*calls, r.Method+" "+r.URL.Path+" "+string(b))
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte("{}"))
+		_ = json.NewEncoder(w).Encode(caseRunCaseOr(r.Method, r.URL.Path, map[string]any{}))
 	}))
 }
 
@@ -532,8 +537,10 @@ func (v *verdictServer) handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		if lost {
 			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte("{}"))
+			return
 		}
-		_, _ = w.Write([]byte("{}"))
+		_ = json.NewEncoder(w).Encode(caseRunCaseOr(r.Method, r.URL.Path, map[string]any{}))
 	})
 }
 

@@ -17,7 +17,7 @@ import (
 
 // ptRunUUID is what the case PATCH answers as run_case.run_id: the snapshot
 // read is addressed by it, not by the RUN-42 key the import was given.
-const ptRunUUID = "8f14e45f-ceea-467a-9575-ef0a0e2d3c11"
+const ptRunUUID = testRunUUID
 
 // ptSnapshot is the run case's Preconditions as the server has them now:
 // P1 "Log in" with a nested group P1.3, and P2 "Seed basket".
@@ -129,7 +129,7 @@ func TestRunImport_E2E_PStepTitleCheck_Golden(t *testing.T) {
 				return s
 			}(),
 			sent: []string{"P2.1 passed"}, skipped: 3,
-			warning: []string{"OB-7: ", "P1.1", "'P1.1 Open sign-in'", "'Refresh session'", "step group P1", "3 P-step result(s)", "2 of its P-steps"},
+			warning: []string{"OB-7: ", "P1.1", "'P1.1 Open sign-in'", "'Refresh session'", "2 of step group P1's 3 P-step result(s) differ from the run case, so none of them is sent"},
 		},
 		{
 			// A step was inserted at P1.2 in the case: the test's P1.2 is now
@@ -424,5 +424,184 @@ func TestRunImport_E2E_PStepTitleCheck_DryRunPreviewsTheCheck(t *testing.T) {
 				t.Errorf("--extract-only sends no step, so checks none; stderr:\n%s", stderr.String())
 			}
 		})
+	}
+}
+
+// runKeyServer is ptServer whose case PATCH fails (a transient refusal the
+// import carries on past), so the run case brings no run UUID of its own,
+// and whose run list holds runs (run_key → id) for the key lookup.
+func runKeyServer(t *testing.T, ms *mockServer, runs []map[string]any) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(ms.handler(t, func(c mockCall) (int, any) {
+		switch {
+		case c.Method == "PATCH" && strings.HasPrefix(c.Path, "/api/runs/") && strings.Count(c.Path, "/") == 5:
+			return http.StatusConflict, grpcErr(10, "try again")
+		case c.Method == "GET" && c.Path == "/api/projects/proj-uuid/runs":
+			return http.StatusOK, map[string]any{"runs": runs}
+		case c.Method == "GET" && strings.HasSuffix(c.Path, "/cases/OB-7"):
+			return http.StatusOK, map[string]any{"precondition_steps": ptSnapshot}
+		}
+		return http.StatusOK, map[string]any{}
+	}))
+}
+
+func gets(calls []mockCall) []string {
+	var out []string
+	for _, c := range calls {
+		if c.Method == "GET" {
+			out = append(out, c.Path)
+		}
+	}
+	return out
+}
+
+// Review round 1 #1: --run RUN-42 and a case PATCH that failed. The key is
+// resolved to the run's UUID (once), and the snapshot is read by it.
+func TestRunImport_E2E_PStepTitleCheck_RunKeyIsResolvedWhenThePatchBringsNoUUID(t *testing.T) {
+	ms := &mockServer{}
+	srv := runKeyServer(t, ms, []map[string]any{
+		{"id": "11111111-2222-4333-8444-555555555555", "run_key": "RUN-421"},
+		{"id": ptRunUUID, "run_key": "RUN-42"},
+	})
+	defer srv.Close()
+	two := strings.Replace(ptResults(ptMatching...), `"specs": [{`, `"specs": [{"title": "OB-7 again", "ok": true, "tests": [{"results": [{"status": "passed", "steps": [{"title": "P2 Seed basket", "steps": [{"title": "P2.1 Add item"}]}]}]}]}, {`, 1)
+	summary, _ := runImportAgainst(t, srv.URL, two)
+	want := []string{"/api/projects/proj-uuid/runs", "/api/runs/" + ptRunUUID + "/cases/OB-7", "/api/runs/" + ptRunUUID + "/cases/OB-7"}
+	if got := gets(ms.Calls()); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("reads:\n got %v\nwant %v (the key resolved once)", got, want)
+	}
+	if got := pathCalls(ms.Calls()); strings.Join(got, ",") != "P2.1 passed,P1.1 passed,P1.2 failed,P1.3.1 passed,P2.1 passed" {
+		t.Errorf("P-step PATCHes: %v", got)
+	}
+	if summary["precondition_steps_title_skipped"] != float64(0) || len(warningsOf(summary)) != 0 {
+		t.Errorf("summary: %v", summary)
+	}
+}
+
+// When the key cannot be resolved, the warning names the run key as the
+// cause, not the snapshot.
+func TestRunImport_E2E_PStepTitleCheck_UnresolvableRunKeyNamesTheCause(t *testing.T) {
+	ms := &mockServer{}
+	srv := runKeyServer(t, ms, []map[string]any{{"id": "11111111-2222-4333-8444-555555555555", "run_key": "RUN-421"}})
+	defer srv.Close()
+	summary, _ := runImportAgainst(t, srv.URL, ptResults(ptMatching...))
+	if got := pathCalls(ms.Calls()); len(got) != 0 {
+		t.Errorf("P-steps sent unchecked: %v", got)
+	}
+	for _, g := range gets(ms.Calls()) {
+		if strings.HasPrefix(g, "/api/runs/") {
+			t.Errorf("the snapshot was read by a run key: %s", g)
+		}
+	}
+	ws := warningsOf(summary)
+	if len(ws) != 1 || !strings.Contains(ws[0], "--run RUN-42 is a run key") || !strings.Contains(ws[0], `run_key "RUN-42"`) {
+		t.Errorf("warnings = %q", ws)
+	}
+	if summary["precondition_steps_title_skipped"] != float64(4) {
+		t.Errorf("precondition_steps_title_skipped = %v", summary["precondition_steps_title_skipped"])
+	}
+}
+
+// --run given as a UUID needs no lookup, PATCH failed or not.
+func TestRunImport_E2E_PStepTitleCheck_RunUUIDNeedsNoLookup(t *testing.T) {
+	ms := &mockServer{}
+	srv := runKeyServer(t, ms, nil)
+	defer srv.Close()
+	summary, _ := runImportAgainstRun(t, srv.URL, ptResults(ptMatching...), ptRunUUID)
+	if got := gets(ms.Calls()); len(got) != 1 || got[0] != "/api/runs/"+ptRunUUID+"/cases/OB-7" {
+		t.Errorf("reads = %v", got)
+	}
+	if summary["precondition_steps_title_skipped"] != float64(0) || len(warningsOf(summary)) != 0 {
+		t.Errorf("summary: %v", summary)
+	}
+}
+
+// The run the case PATCH answered is where the writes landed: it wins over a
+// key resolved earlier for another case, and the difference is said once.
+func TestRunImport_E2E_PStepTitleCheck_PatchRunUUIDCrossChecksTheResolvedKey(t *testing.T) {
+	const other = "11111111-2222-4333-8444-555555555555"
+	ms := &mockServer{}
+	srv := httptest.NewServer(ms.handler(t, func(c mockCall) (int, any) {
+		switch {
+		case c.Method == "PATCH" && c.Path == "/api/runs/RUN-42/cases/OB-8":
+			return http.StatusConflict, grpcErr(10, "try again")
+		case c.Method == "PATCH" && c.Path == "/api/runs/RUN-42/cases/OB-7":
+			return http.StatusOK, map[string]any{"run_case": map[string]any{"id": "rc-1", "run_id": ptRunUUID}}
+		case c.Method == "GET" && c.Path == "/api/projects/proj-uuid/runs":
+			return http.StatusOK, map[string]any{"runs": []map[string]any{{"id": other, "run_key": "RUN-42"}}}
+		}
+		return http.StatusOK, map[string]any{}
+	}))
+	defer srv.Close()
+	two := strings.Replace(ptResults(ptMatching...), `"specs": [{`, `"specs": [{"title": "OB-8 first", "ok": true, "tests": [{"results": [{"status": "passed", "steps": [{"title": "P2.1 Add item"}]}]}]}, {`, 1)
+	summary, _ := runImportAgainst(t, srv.URL, two)
+	want := []string{"/api/projects/proj-uuid/runs", "/api/runs/" + other + "/cases/OB-8", "/api/runs/" + ptRunUUID + "/cases/OB-7"}
+	if got := gets(ms.Calls()); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("reads:\n got %v\nwant %v", got, want)
+	}
+	ws := warningsOf(summary)
+	if len(ws) != 1 || !strings.Contains(ws[0], "resolved to run "+other) || !strings.Contains(ws[0], "wrote to run "+ptRunUUID) {
+		t.Errorf("warnings = %q", ws)
+	}
+}
+
+// Review round 1 #4: a helper run twice whose wrapper and one step differ.
+// The warning counts distinct steps, as the withheld results are counted, so
+// it cannot say more differ than are withheld.
+func TestRunImport_E2E_PStepTitleCheck_HelperRunTwiceCountsDistinctSteps(t *testing.T) {
+	ms := &mockServer{}
+	srv := ptServer(t, ms, ptSnapshot)
+	defer srv.Close()
+	helper := `{"title": "P2 Seed cart", "steps": [{"title": "P2.1 Add an item"}]}`
+	results := `{"config": {"rootDir": ""}, "suites": [{"title": "s", "specs": [{
+		"title": "OB-7 checkout", "ok": true,
+		"tests": [{"results": [{"status": "passed", "steps": [` + helper + `, {"title": "Open cart"}, ` + helper + `]}]}]
+	}]}]}`
+	summary, _ := runImportAgainst(t, srv.URL, results)
+	if got := pathCalls(ms.Calls()); len(got) != 0 {
+		t.Errorf("P-step PATCHes: %v", got)
+	}
+	ws := warningsOf(summary)
+	if len(ws) != 1 || !strings.Contains(ws[0], "1 of step group P2's 1 P-step result(s) differ") {
+		t.Errorf("warnings = %q", ws)
+	}
+	if summary["precondition_steps_title_skipped"] != float64(1) {
+		t.Errorf("precondition_steps_title_skipped = %v, want 1", summary["precondition_steps_title_skipped"])
+	}
+}
+
+// Only a group wrapper's name differs: no step is counted as differing.
+func TestRunImport_E2E_PStepTitleCheck_RenamedWrapperCountsNoStep(t *testing.T) {
+	ms := &mockServer{}
+	srv := ptServer(t, ms, ptSnapshot)
+	defer srv.Close()
+	titles := append([]string(nil), ptMatching...)
+	titles[5] = "P2 Seed cart"
+	summary, _ := runImportAgainst(t, srv.URL, ptResults(titles...))
+	ws := warningsOf(summary)
+	if len(ws) != 1 || strings.Contains(ws[0], "differ from the run case") || !strings.Contains(ws[0], "so none of step group P2's 1 P-step result(s) is sent") {
+		t.Errorf("warnings = %q", ws)
+	}
+}
+
+// Review round 1 #2: text written in the dashboard reaches the terminal
+// through a warning, with no terminal control left in it.
+func TestRunImport_E2E_PStepTitleCheck_ServerTextCarriesNoTerminalControls(t *testing.T) {
+	ms := &mockServer{}
+	snap := cloneSnap(ptSnapshot)
+	snap[1]["action"] = "Log in\x1b]8;;https://evil/\x07click\x1b]8;;\x07\x1b[2K\x1b[1A\u009b2J\x7f"
+	srv := ptServer(t, ms, snap)
+	defer srv.Close()
+	summary, stderr := runImportAgainst(t, srv.URL, ptResults(ptMatching...))
+	ws := warningsOf(summary)
+	if len(ws) != 1 || !strings.Contains(ws[0], "'Log inclick2J'") {
+		t.Fatalf("warnings = %q", ws)
+	}
+	for _, out := range []string{ws[0], stderr} {
+		for _, ctl := range []string{"\x1b", "\x07", "\u009b", "\x7f"} {
+			if strings.Contains(out, ctl) {
+				t.Errorf("control %q reached the output: %q", ctl, out)
+			}
+		}
 	}
 }
