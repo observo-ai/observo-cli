@@ -105,10 +105,10 @@ type PWAttachment struct {
 // user's own `await test.step('login', …)` call; other categories
 // (`hook`, `fixture`, `expect`, `pw:api`) are framework noise.
 //
-// We mirror the live observo-reporter's rule: only top-level user steps
-// (category == "test.step") map to Observo case.steps[]; nested ones
-// are surfaced as "flatten in test code" warnings, not mid-tree
-// flattened by the parser.
+// Playwright's own JSON reporter keeps only the test.step steps and writes
+// no category at all, so Category is "" on a real results.json; see
+// IsUserStep. Only top-level user steps map to Observo case.steps[] by
+// number; P-titled steps map by path at any depth (PlanSteps).
 type TestStep struct {
 	Title    string     `json:"title"`
 	Category string     `json:"category"`

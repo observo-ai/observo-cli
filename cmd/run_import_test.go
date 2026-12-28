@@ -879,6 +879,7 @@ func resetRunImportFlags() {
 	riUploadPass = false
 	riDryRun = false
 	riExtractOnly = false
+	riNoPPaths = false
 	riStateFile = state.DefaultPath
 }
 
