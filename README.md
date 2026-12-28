@@ -173,8 +173,8 @@ not fail.
 Each top-level `test.step` is reported as the case's step 1, 2, 3 … in the
 order it ran. Nested steps are not numbered.
 
-> **Changed in v0.13.0:** step statuses are now imported from the
-> `results.json` that Playwright's own JSON reporter writes. Up to v0.12.2
+> **Changed in v0.14.0:** step statuses are now imported from the
+> `results.json` that Playwright's own JSON reporter writes. Up to v0.13.0
 > the importer only recognised steps carrying a `category` field, which that
 > reporter does not write, so it sent no step statuses at all from a real
 > report (only case statuses and attachments). After upgrading, the steps of

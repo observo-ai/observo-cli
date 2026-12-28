@@ -285,7 +285,7 @@ const v0122JSONReport = `{
 
 const v0122HumanLine = "imported run=RUN-42 specs=1 resolved=1 skipped=0 attachments=0 errors=0 steps=4 bugs=0 bug_errors=0\n"
 
-func TestRunImport_E2E_NoPreconditionPathsIsByteIdenticalToV0122(t *testing.T) {
+func TestRunImport_E2E_NoPreconditionPathsIsByteIdenticalToV0130(t *testing.T) {
 	for _, jsonMode := range []bool{true, false} {
 		resetRunImportFlags()
 		resetRootFlags()
