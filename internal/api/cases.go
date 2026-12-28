@@ -2,9 +2,12 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
+	"strings"
 )
 
 // CaseStatus is the closed set of allowed run-case statuses.
@@ -148,4 +151,101 @@ func (c *Client) UpdateRunCaseStep(ctx context.Context, req UpdateRunCaseStepReq
 	path := fmt.Sprintf("/api/runs/%s/cases/%s/steps/%d",
 		url.PathEscape(req.RunID), url.PathEscape(req.ShortCode), req.StepIndex)
 	return c.DoJSON(ctx, "PATCH", path, req, nil)
+}
+
+// UpdateRunCasePreconditionStepRequest sets the status of one shared step
+// occurrence in a run case's Preconditions snapshot, addressed by its path
+// (P1.2). OB-1150: the server (OB-1143) takes the path where a step number
+// goes on the same per-step PATCH route, so this is that route with a path.
+type UpdateRunCasePreconditionStepRequest struct {
+	RunID     string `json:"-"`
+	ShortCode string `json:"-"`
+	Path      string `json:"-"` // P1, P1.2, P10.3.1
+
+	Status  string `json:"status"`            // passed|failed|skipped|blocked
+	Comment string `json:"comment,omitempty"` // free-form text, shown in dashboard
+}
+
+// preconditionPathRE is the path the server accepts, in the upper-case form
+// the CLI sends.
+var preconditionPathRE = regexp.MustCompile(`^P[1-9][0-9]*(?:\.[1-9][0-9]*)*$`)
+
+// UpdateRunCasePreconditionStep PATCHes /api/runs/{run}/cases/{code}/steps/{path}.
+// Classify a failure with ClassifyPreconditionStepError: an unknown path, a
+// path naming a group, and a server too old for paths are each something the
+// import reports as a warning rather than as a failed write.
+func (c *Client) UpdateRunCasePreconditionStep(ctx context.Context, req UpdateRunCasePreconditionStepRequest) error {
+	if req.RunID == "" || req.ShortCode == "" {
+		return errors.New("UpdateRunCasePreconditionStep: run_id and short_code required")
+	}
+	if !preconditionPathRE.MatchString(req.Path) {
+		return fmt.Errorf("UpdateRunCasePreconditionStep: invalid precondition path %q (want P1, P1.2, …)", req.Path)
+	}
+	if !IsValidCaseStatus(req.Status) {
+		return fmt.Errorf("UpdateRunCasePreconditionStep: invalid status %q", req.Status)
+	}
+	path := fmt.Sprintf("/api/runs/%s/cases/%s/steps/%s",
+		url.PathEscape(req.RunID), url.PathEscape(req.ShortCode), url.PathEscape(req.Path))
+	return c.DoJSON(ctx, "PATCH", path, req, nil)
+}
+
+// PreconditionStepErrorKind says why the server refused a P-step write.
+type PreconditionStepErrorKind int
+
+const (
+	// PreconditionStepErrOther is any other failure (network, auth, the run
+	// case not attached to the run, …).
+	PreconditionStepErrOther PreconditionStepErrorKind = iota
+	// PreconditionStepErrUnknownPath: the run case has no occurrence at that
+	// path (the case's step groups differ from what the test titles say).
+	PreconditionStepErrUnknownPath
+	// PreconditionStepErrGroupPath: the path names a step group, whose status
+	// is derived from its steps.
+	PreconditionStepErrGroupPath
+	// PreconditionStepErrUnsupported: the server predates P-steps (OB-1143)
+	// and rejects a path as a malformed step_id.
+	PreconditionStepErrUnsupported
+)
+
+// grpcStatusBody is the grpc-gateway error body: {"code": 5, "message": "…"}.
+type grpcStatusBody struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+// gRPC codes the gateway puts in the body. The HTTP status alone cannot tell
+// InvalidArgument from FailedPrecondition: both are 400.
+const (
+	grpcInvalidArgument    = 3
+	grpcNotFound           = 5
+	grpcFailedPrecondition = 9
+)
+
+// ClassifyPreconditionStepError reads the gRPC code and message the server
+// put in an error response to UpdateRunCasePreconditionStep.
+//
+// The messages are matched as well as the codes because a code alone is
+// ambiguous: NotFound is also what a run case not attached to the run gets,
+// and InvalidArgument is also a bad status. The phrases matched are the ones
+// the server writes for exactly these cases (gapi/rpc_run_precondition_steps.go
+// and the pre-OB-1143 step_id validation of UpdateTestRunCaseStep).
+func ClassifyPreconditionStepError(err error) PreconditionStepErrorKind {
+	var herr *HTTPError
+	if !errors.As(err, &herr) {
+		return PreconditionStepErrOther
+	}
+	var body grpcStatusBody
+	if json.Unmarshal([]byte(herr.Body), &body) != nil {
+		return PreconditionStepErrOther
+	}
+	msg := strings.ToLower(body.Message)
+	switch {
+	case body.Code == grpcNotFound && strings.Contains(msg, "precondition step not found"):
+		return PreconditionStepErrUnknownPath
+	case body.Code == grpcFailedPrecondition && strings.Contains(msg, "step group"):
+		return PreconditionStepErrGroupPath
+	case body.Code == grpcInvalidArgument && strings.Contains(msg, "invalid step_id"):
+		return PreconditionStepErrUnsupported
+	}
+	return PreconditionStepErrOther
 }

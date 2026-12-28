@@ -51,6 +51,15 @@ Short-code resolution priority (first match wins):
 Cases without a resolvable short code are skipped with a warning;
 the import does not fail.
 
+Steps: each top-level test.step is the case's step 1, 2, 3 … in order.
+A test.step titled with a precondition path — 'P1', 'P1.2', 'P10.3.1',
+then a space, a colon or the end of the title — reports the shared step
+at that path in the run case's Preconditions instead, and takes no step
+number. P-steps are found at any depth (a group helper's steps inside
+its 'P1 …' step); a P-step with P-steps inside it is a group and only
+its steps are reported. A path the run case does not have is a warning,
+not a failure.
+
 Coexistence: this is a POST-MORTEM importer — for live test-by-test
 status updates during the run use the @observo/playwright-reporter npm
 package or the existing reporter shim. Running both against the same
@@ -103,6 +112,17 @@ type importSummary struct {
 	AttachmentsErr int    `json:"attachments_err"`
 	StepsPatched   int    `json:"steps_patched"`
 	DryRun         bool   `json:"dry_run,omitempty"`
+
+	// OB-1150: shared step occurrences (P-steps) reported by path. Kept out
+	// of steps_patched, which still counts the case's own steps only.
+	PreconditionStepsPatched int `json:"precondition_steps_patched"`
+	// P-steps whose path the run case does not have (or that name a group):
+	// warned about and skipped, never a failed import.
+	PreconditionStepsUnknown int `json:"precondition_steps_unknown"`
+	// P-steps not sent because the server predates P-steps.
+	PreconditionStepsUnsupported int `json:"precondition_steps_unsupported"`
+	// Warnings is everything the import skipped and the user should look at.
+	Warnings []string `json:"warnings"`
 }
 
 func runImportExec(cmd *cobra.Command, args []string) error {
@@ -216,6 +236,7 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 
 	stderr := cmd.ErrOrStderr()
 	ctx := context.Background()
+	var pSteps preconditionStepState
 	results.IterTests(func(parents []string, spec *playwright.Spec) {
 		summary.TotalSpecs++
 		final := pickFinalResult(spec)
@@ -291,44 +312,39 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 			}
 		}
 
-		// Top-level test.step → run-case step PATCH (1-based). Mirrors
-		// the live reporter rule: only category="test.step" maps;
-		// expect/hook/fixture/pw:api don't. --extract-only skips this
-		// for the same reason as the case PATCH above.
-		stepIdx := 0
-		for _, step := range final.Steps {
-			if step.Category != "test.step" {
-				continue
-			}
-			stepIdx++
-			stepStatus := "passed"
-			var stepComment string
-			if step.Error != nil {
-				stepStatus = "failed"
-				stepComment = step.Error.Message
-			}
-			if riExtractOnly {
-				continue
-			}
-			if !riDryRun {
-				if err := client.UpdateRunCaseStep(ctx, api.UpdateRunCaseStepRequest{
-					RunID:     runID,
-					ShortCode: code,
-					StepIndex: stepIdx,
-					Status:    stepStatus,
-					Comment:   redact.Apply(stepComment),
-				}); err != nil {
-					fmt.Fprintf(stderr, "%s step %d: PATCH: %v\n", code, stepIdx, err)
-					continue
+		// Steps. PlanSteps keeps the pre-OB-1150 rule for the case's own
+		// steps: every top-level test.step is step 1, 2, 3 … (1-based),
+		// mirroring the live reporter (only category="test.step" maps;
+		// expect/hook/fixture/pw:api don't). OB-1150 takes out of that
+		// numbering the steps titled with a precondition path (P1.2 …):
+		// those report the run case's shared step occurrences by path.
+		// --extract-only skips both for the same reason as the case PATCH.
+		plan := playwright.PlanSteps(final.Steps)
+		if !riExtractOnly {
+			for _, step := range plan.Main {
+				if !riDryRun {
+					if err := client.UpdateRunCaseStep(ctx, api.UpdateRunCaseStepRequest{
+						RunID:     runID,
+						ShortCode: code,
+						StepIndex: step.Index,
+						Status:    step.Status,
+						Comment:   redact.Apply(step.Comment),
+					}); err != nil {
+						fmt.Fprintf(stderr, "%s step %d: PATCH: %v\n", code, step.Index, err)
+						continue
+					}
+					// Counter reflects actual successful API calls only; in
+					// dry-run no PATCH was made, so `steps_patched` stays
+					// 0 — important for CI scripts that gate on summary
+					// JSON before promoting a real import. (Same pattern
+					// applies to AttachmentsOK below.)
+					summary.StepsPatched++
+				} else {
+					fmt.Fprintf(stderr, "would PATCH %s step %d status=%s\n", code, step.Index, step.Status)
 				}
-				// Counter reflects actual successful API calls only; in
-				// dry-run no PATCH was made, so `steps_patched` stays
-				// 0 — important for CI scripts that gate on summary
-				// JSON before promoting a real import. (Same pattern
-				// applies to AttachmentsOK below.)
-				summary.StepsPatched++
-			} else {
-				fmt.Fprintf(stderr, "would PATCH %s step %d status=%s\n", code, stepIdx, stepStatus)
+			}
+			for _, step := range plan.Precondition {
+				importPreconditionStep(ctx, client, stderr, runID, code, step, redact, &summary, &pSteps)
 			}
 		}
 
@@ -429,6 +445,12 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 			}
 		}
 	})
+
+	if summary.PreconditionStepsUnsupported > 0 {
+		warnf(stderr, &summary,
+			"the server does not accept precondition paths (P1.2): %d P-step result(s) were not imported; the case's own steps were. Upgrade the Observo server to record them",
+			summary.PreconditionStepsUnsupported)
+	}
 
 	p := output.New(cfg.JSON)
 	p.Out = cmd.OutOrStdout()
@@ -610,7 +632,21 @@ func summaryToMap(s importSummary) map[string]any {
 		"attachments_err": s.AttachmentsErr,
 		"steps_patched":   s.StepsPatched,
 		"dry_run":         s.DryRun,
+
+		"precondition_steps_patched":     s.PreconditionStepsPatched,
+		"precondition_steps_unknown":     s.PreconditionStepsUnknown,
+		"precondition_steps_unsupported": s.PreconditionStepsUnsupported,
+		"warnings":                       warningsOrEmpty(s.Warnings),
 	}
+}
+
+// warningsOrEmpty keeps "warnings" a JSON array even when there are none, so
+// a CI script can read its length without a null check.
+func warningsOrEmpty(w []string) []string {
+	if w == nil {
+		return []string{}
+	}
+	return w
 }
 
 func summaryHuman(s importSummary) string {
@@ -618,7 +654,76 @@ func summaryHuman(s importSummary) string {
 	if s.DryRun {
 		prefix = "dry-run: would import"
 	}
-	return fmt.Sprintf("%s run=%s specs=%d resolved=%d skipped=%d attachments=%d errors=%d steps=%d",
+	line := fmt.Sprintf("%s run=%s specs=%d resolved=%d skipped=%d attachments=%d errors=%d steps=%d",
 		prefix, s.Run, s.TotalSpecs, s.ResolvedCases, s.SkippedNoCode,
 		s.AttachmentsOK, s.AttachmentsErr, s.StepsPatched)
+	// Appended only when there is something to say, so the line an import
+	// without P-steps prints is the one it printed before OB-1150.
+	if s.PreconditionStepsPatched > 0 || len(s.Warnings) > 0 {
+		line += fmt.Sprintf(" p_steps=%d warnings=%d", s.PreconditionStepsPatched, len(s.Warnings))
+	}
+	return line
+}
+
+// preconditionStepState is what one import learns about the server's P-step
+// support: once it has rejected a path as a malformed step_id, it predates
+// P-steps, and the remaining P-steps are counted rather than sent.
+type preconditionStepState struct {
+	unsupported bool
+}
+
+// importPreconditionStep sends one P-step result by path (OB-1150). Nothing in
+// here fails the import: an unknown path, a group path and a server without
+// P-step support are warnings, and any other error is reported the way a
+// failed main-step PATCH is.
+func importPreconditionStep(
+	ctx context.Context,
+	client *api.Client,
+	stderr io.Writer,
+	runID, code string,
+	step playwright.PreconditionStepResult,
+	redact *playwright.Redactor,
+	summary *importSummary,
+	st *preconditionStepState,
+) {
+	if riDryRun {
+		fmt.Fprintf(stderr, "would PATCH %s step %s status=%s\n", code, step.Path, step.Status)
+		return
+	}
+	if st.unsupported {
+		summary.PreconditionStepsUnsupported++
+		return
+	}
+	err := client.UpdateRunCasePreconditionStep(ctx, api.UpdateRunCasePreconditionStepRequest{
+		RunID:     runID,
+		ShortCode: code,
+		Path:      step.Path,
+		Status:    step.Status,
+		Comment:   redact.Apply(step.Comment),
+	})
+	if err == nil {
+		summary.PreconditionStepsPatched++
+		return
+	}
+	switch api.ClassifyPreconditionStepError(err) {
+	case api.PreconditionStepErrUnknownPath:
+		summary.PreconditionStepsUnknown++
+		warnf(stderr, summary, "%s: step %q: the run case has no precondition step %s; skipped", code, step.Title, step.Path)
+	case api.PreconditionStepErrGroupPath:
+		summary.PreconditionStepsUnknown++
+		warnf(stderr, summary, "%s: step %q: %s is a step group, whose status comes from its steps; title its steps %s.1, %s.2 … to report them; skipped",
+			code, step.Title, step.Path, step.Path, step.Path)
+	case api.PreconditionStepErrUnsupported:
+		st.unsupported = true
+		summary.PreconditionStepsUnsupported++
+	default:
+		fmt.Fprintf(stderr, "%s step %s: PATCH: %v\n", code, step.Path, err)
+	}
+}
+
+// warnf records a warning in the summary and prints it.
+func warnf(stderr io.Writer, summary *importSummary, format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	summary.Warnings = append(summary.Warnings, msg)
+	fmt.Fprintf(stderr, "warning: %s\n", msg)
 }

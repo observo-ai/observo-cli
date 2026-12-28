@@ -168,6 +168,39 @@ sources, in order, and stops at the first match:
 Tests with no resolvable code are skipped with a warning; the import does
 not fail.
 
+### Step statuses
+
+Each top-level `test.step` is reported as the case's step 1, 2, 3 … in the
+order it ran. Nested steps are not numbered.
+
+Shared steps (the step groups in a case's Preconditions) are reported by
+their path. A `test.step` whose title starts with a path sets the status of
+the shared step at that path in the run case, and takes no step number:
+
+```ts
+// tests/support/step-groups/login-and-token.ts
+export async function loginAndToken(page) {
+  await test.step('P1 Login and token', async () => {
+    await test.step('P1.1 Open the sign-in page', async () => { … });
+    await test.step('P1.2 Refresh token', async () => { … });
+  });
+}
+```
+
+- A path is an upper-case `P` and dot-separated positions counted from 1
+  (`P1`, `P1.2`, `P10.3.1`), followed by a space, a colon or the end of the
+  title (`P1.2. Refresh` works too). `Prepare data`, `P2P transfer`,
+  `P1-2 …` and lower-case `p1.2 …` are ordinary step titles.
+- P-steps are found at any depth, including inside a numbered step and in
+  hooks. A P-step with P-steps inside it is a group: its status comes from
+  its steps, so only those are sent.
+- The same path reported twice is sent once, as failed if either failed.
+- A path the run case does not have is a warning in the report
+  (`precondition_steps_unknown`, `warnings` in `--json`); the import goes
+  on. Against a server without shared-step support, the P-steps are counted
+  in `precondition_steps_unsupported` with one warning, and everything else
+  imports as before.
+
 ### What gets uploaded per failed case
 
 | Artifact            | Source                                                       |
@@ -216,8 +249,8 @@ the video / trace / screenshot files the reporter already pushed.
 observo run import --from playwright ./test-results --run RUN-42 --extract-only
 ```
 
-Skipped in this mode: case status updates, per-step status updates, raw
-artifact uploads.
+Skipped in this mode: case status updates, per-step status updates
+(shared-step paths included), raw artifact uploads.
 
 Still uploaded: the extracted `console.json`, `network.json` (from
 `trace.zip`), and `failure.json` (from the test's error objects).
