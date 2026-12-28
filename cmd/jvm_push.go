@@ -85,6 +85,7 @@ type pushSummary struct {
 	EvidenceCases int    `json:"evidence_cases"`
 	BugsAttached  int    `json:"bugs_attached"`
 	BugsAlready   int    `json:"bugs_already_linked"`
+	BugsErr       int    `json:"bugs_err"`
 	Errors        int    `json:"errors"`
 	DryRun        bool   `json:"dry_run,omitempty"`
 }
@@ -143,7 +144,7 @@ func jvmPushExec(cmd *cobra.Command, args []string) error {
 	summary := pushSummary{Run: runID, Project: project, DryRun: jpDryRun}
 	capturedAt := time.Now().UTC().Format(time.RFC3339)
 	var bugs knownBugTally
-	warnedNoProject := false
+	var pending pendingBugs
 
 	for _, e := range m.Entries {
 		if !e.Tracked() {
@@ -178,23 +179,9 @@ func jvmPushExec(cmd *cobra.Command, args []string) error {
 			summary.CasesUpdated++
 		}
 
-		// Known bugs (OB-1163): only where the result is one a bug can
-		// explain, and only after the status write, which is what names
-		// the run case to attach them to.
-		if found := knownbugs.FromReferences(e.References); len(found) > 0 && knownbugs.Explains(status) {
-			switch {
-			case project == "":
-				if !warnedNoProject {
-					fmt.Fprintln(stderr, "warn: known bugs not attached — attaching needs a project (pass --project)")
-					warnedNoProject = true
-				}
-			case !jpDryRun && runCase.ID == "":
-				fmt.Fprintf(stderr, "warn: %s: the server did not return the run case, so its known bugs were not attached\n", *e.Code)
-				summary.Errors++
-			default:
-				attachKnownBugs(ctx, client, stderr, project, runCase.ID, *e.Code, found, jpDryRun, &bugs)
-			}
-		}
+		// Known bugs (OB-1163): recorded with the status just written, and
+		// attached after the loop on the status the run case ENDS at.
+		pending.record(*e.Code, runCase.ID, status, knownbugs.FromReferences(e.References))
 
 		// Per-case HTTP-traffic evidence.
 		if ex := httpEv[e.FQName]; len(ex) > 0 {
@@ -213,8 +200,14 @@ func jvmPushExec(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	summary.BugsAttached, summary.BugsAlready = bugs.Attached, bugs.AlreadyLinked
-	summary.Errors += bugs.Errors
+	if project == "" {
+		if pending.anyAttachable() {
+			fmt.Fprintln(stderr, "warn: known bugs not attached — attaching needs a project (pass --project)")
+		}
+	} else {
+		pending.flush(ctx, client, stderr, project, jpDryRun, &bugs)
+	}
+	summary.BugsAttached, summary.BugsAlready, summary.BugsErr = bugs.Attached, bugs.AlreadyLinked, bugs.Errors
 
 	p := output.New(cfg.JSON)
 	p.Out = cmd.OutOrStdout()
@@ -370,6 +363,7 @@ func pushSummaryToMap(s pushSummary) map[string]any {
 		"evidence_cases":      s.EvidenceCases,
 		"bugs_attached":       s.BugsAttached,
 		"bugs_already_linked": s.BugsAlready,
+		"bugs_err":            s.BugsErr,
 		"errors":              s.Errors,
 		"dry_run":             s.DryRun,
 	}
@@ -380,6 +374,6 @@ func pushSummaryHuman(s pushSummary) string {
 	if s.DryRun {
 		prefix = "dry-run: would push"
 	}
-	return fmt.Sprintf("%s run=%s updated=%d skipped=%d evidence=%d bugs=%d errors=%d",
-		prefix, s.Run, s.CasesUpdated, s.CasesSkipped, s.EvidenceCases, s.BugsAttached, s.Errors)
+	return fmt.Sprintf("%s run=%s updated=%d skipped=%d evidence=%d bugs=%d bug_errors=%d errors=%d",
+		prefix, s.Run, s.CasesUpdated, s.CasesSkipped, s.EvidenceCases, s.BugsAttached, s.BugsErr, s.Errors)
 }

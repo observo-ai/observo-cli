@@ -291,7 +291,8 @@ site. A refusal warns and the push carries on. The summary counts them as
 
 Playwright tests get the same through `run import`: an annotation
 `{ type: 'issue', description: 'PD-742' }` (a key or a Jira issue URL) on a
-failed, skipped or timed-out test.
+failed, skipped or timed-out test. `--extract-only` writes no status and so
+attaches no known bugs — the live reporter's run owns both.
 
 `import` is a **dev-machine operation** — it produces a diff someone has to
 commit. Under `CI=true` it refuses `--apply` unless `--allow-ci` is also given.

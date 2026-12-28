@@ -23,6 +23,20 @@ type Bug struct {
 	Ref string
 }
 
+// identity is what makes two bugs the same: the key AND the site it was named
+// on. A bare key means the project's site, so it is not the same as PD-9 on a
+// URL naming another site — dropping either would lose the one the server
+// accepts. The same issue named twice on one site still goes once.
+func (b Bug) identity() string {
+	host := ""
+	if b.URL != "" {
+		if u, err := url.Parse(b.URL); err == nil {
+			host = strings.ToLower(u.Host)
+		}
+	}
+	return host + "|" + b.Ref
+}
+
 // keyShape is the server's Jira-key grammar (jiraIssueKeyPattern): a project
 // key, a dash, a number. Anything else would be refused, so it is not sent.
 func keyShape(s string) bool {
@@ -87,27 +101,31 @@ func fromValue(raw string) (Bug, bool) {
 }
 
 // FromReferences picks the attachable bugs out of a test's Allure references.
-// A ticket (@Issue) is its URL when that is a Jira issue URL, else its key; a
+// A ticket (@Issue) is its URL when it has one — and nothing when that URL is
+// not a Jira issue URL — else its key; a
 // link (@Link) only when its URL is a Jira issue URL. tms links never reach
 // here — they are Observo's own join (OB-551). Each issue appears once, by key.
 func FromReferences(refs []jvm.Reference) []Bug {
 	var out []Bug
 	seen := map[string]bool{}
 	add := func(b Bug, ok bool) {
-		if ok && !seen[b.Ref] {
-			seen[b.Ref] = true
+		if ok && !seen[b.identity()] {
+			seen[b.identity()] = true
 			out = append(out, b)
 		}
 	}
 	for _, r := range refs {
 		switch r.Kind {
 		case jvm.RefKindTicket:
-			// The URL first: it names the site, so the server can refuse
-			// a ticket from another Jira that shares the key. The bare key
-			// only when the report has no usable URL (no issue link
-			// pattern configured), and then it means the project's site.
-			if b, ok := fromURL(r.URL); ok {
-				add(b, true)
+			// A URL names the site, so it is sent as the URL and the server
+			// refuses a ticket from another Jira that shares the key. One
+			// this cannot read (http, a self-hosted Jira, another tracker's
+			// slug) is sent as NOTHING: turning it into the bare key would
+			// attach the project's own ticket of that number instead. The
+			// bare key only when the report has no URL at all (no issue
+			// link pattern configured), and then it means the project's site.
+			if strings.TrimSpace(r.URL) != "" {
+				add(fromURL(r.URL))
 			} else {
 				add(fromKey(r.Value))
 			}
@@ -133,8 +151,21 @@ func FromAnnotations(anns []Annotation) []Bug {
 		if !strings.EqualFold(strings.TrimSpace(a.Type), "issue") {
 			continue
 		}
-		if b, ok := fromValue(a.Description); ok && !seen[b.Ref] {
-			seen[b.Ref] = true
+		if b, ok := fromValue(a.Description); ok && !seen[b.identity()] {
+			seen[b.identity()] = true
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// Dedup drops a bug already in the list by identity, keeping the first.
+func Dedup(bugs []Bug) []Bug {
+	var out []Bug
+	seen := map[string]bool{}
+	for _, b := range bugs {
+		if !seen[b.identity()] {
+			seen[b.identity()] = true
 			out = append(out, b)
 		}
 	}

@@ -55,7 +55,8 @@ the import does not fail.
 Known bugs: an annotation { type: 'issue', description: 'PD-742' } (a Jira
 key or issue URL) on a failed, skipped or timed-out test is attached to its
 run case as the known cause. Shown only — the status is what the test
-reported; passed tests get none; a re-import attaches nothing twice.
+reported; passed tests get none; a re-import attaches nothing twice. Not with
+--extract-only, which writes no status.
 
 Coexistence: this is a POST-MORTEM importer — for live test-by-test
 status updates during the run use the @observo/playwright-reporter npm
@@ -226,6 +227,8 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 	stderr := cmd.ErrOrStderr()
 	ctx := context.Background()
 	var bugTally knownBugTally
+	var pendingBugs pendingBugs
+	extractOnlyBugs := false
 	results.IterTests(func(parents []string, spec *playwright.Spec) {
 		summary.TotalSpecs++
 		final := pickFinalResult(spec)
@@ -299,21 +302,21 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 				fmt.Fprintf(stderr, "%s: PATCH case status: %v\n", code, err)
 				// Continue to attachments anyway — server may have the
 				// case already attached and reject is on something else.
-			} else if bugs := knownbugs.FromAnnotations(specAnnotations(spec, final)); len(bugs) > 0 && knownbugs.Explains(status) {
-				// Known bugs (OB-1163): `issue` annotations on a test whose
-				// result a bug can explain. Needs the run case the PATCH
-				// just wrote, so a failed PATCH attaches nothing.
-				if rc.ID == "" {
-					fmt.Fprintf(stderr, "warn: %s: the server did not return the run case, so its known bugs were not attached\n", code)
-					summary.BugsErr++
-				} else {
-					attachKnownBugs(ctx, client, stderr, projectID, rc.ID, code, bugs, false, &bugTally)
-				}
+				// No status was written, so no known bug is recorded.
+			} else {
+				// Known bugs (OB-1163): attached after the walk, on the
+				// status the run case ends at (two specs can share a code).
+				pendingBugs.record(code, rc.ID, status, knownbugs.FromAnnotations(specAnnotations(spec, final)))
 			}
 		}
-		if riDryRun {
+		switch {
+		case riDryRun:
+			pendingBugs.record(code, "", status, knownbugs.FromAnnotations(specAnnotations(spec, final)))
+		case riExtractOnly:
+			// No PATCH ran, so there is no run case to attach to: the live
+			// reporter that owns status owns known bugs too.
 			if bugs := knownbugs.FromAnnotations(specAnnotations(spec, final)); len(bugs) > 0 && knownbugs.Explains(status) {
-				attachKnownBugs(ctx, client, stderr, projectID, "", code, bugs, true, &bugTally)
+				extractOnlyBugs = true
 			}
 		}
 
@@ -455,8 +458,11 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 			}
 		}
 	})
-	summary.BugsAttached, summary.BugsAlready = bugTally.Attached, bugTally.AlreadyLinked
-	summary.BugsErr += bugTally.Errors
+	pendingBugs.flush(ctx, client, stderr, projectID, riDryRun, &bugTally)
+	if extractOnlyBugs {
+		fmt.Fprintln(stderr, "note: --extract-only attaches no known bugs (no status is written, so there is no run case to attach them to)")
+	}
+	summary.BugsAttached, summary.BugsAlready, summary.BugsErr = bugTally.Attached, bugTally.AlreadyLinked, bugTally.Errors
 
 	p := output.New(cfg.JSON)
 	p.Out = cmd.OutOrStdout()
@@ -626,8 +632,9 @@ func uploadExtractedJSON(
 	return nil
 }
 
-// specAnnotations is every annotation Playwright reported for the spec: each
-// project's test-level ones, and the final attempt's own.
+// specAnnotations is the annotations of the result whose status was written:
+// its test's (the browser project that produced it) and that attempt's own. A
+// bug annotated only on chromium is not webkit's known cause.
 func specAnnotations(spec *playwright.Spec, final *playwright.TestResult) []knownbugs.Annotation {
 	var out []knownbugs.Annotation
 	add := func(as []playwright.Annotation) {
@@ -635,12 +642,17 @@ func specAnnotations(spec *playwright.Spec, final *playwright.TestResult) []know
 			out = append(out, knownbugs.Annotation{Type: a.Type, Description: a.Description})
 		}
 	}
-	for _, t := range spec.Tests {
-		add(t.Annotations)
+	if final == nil {
+		return nil
 	}
-	if final != nil {
-		add(final.Annotations)
+	for i := range spec.Tests {
+		for j := range spec.Tests[i].Results {
+			if &spec.Tests[i].Results[j] == final {
+				add(spec.Tests[i].Annotations)
+			}
+		}
 	}
+	add(final.Annotations)
 	return out
 }
 
@@ -667,7 +679,7 @@ func summaryHuman(s importSummary) string {
 	if s.DryRun {
 		prefix = "dry-run: would import"
 	}
-	return fmt.Sprintf("%s run=%s specs=%d resolved=%d skipped=%d attachments=%d errors=%d steps=%d bugs=%d",
+	return fmt.Sprintf("%s run=%s specs=%d resolved=%d skipped=%d attachments=%d errors=%d steps=%d bugs=%d bug_errors=%d",
 		prefix, s.Run, s.TotalSpecs, s.ResolvedCases, s.SkippedNoCode,
-		s.AttachmentsOK, s.AttachmentsErr, s.StepsPatched, s.BugsAttached)
+		s.AttachmentsOK, s.AttachmentsErr, s.StepsPatched, s.BugsAttached, s.BugsErr)
 }

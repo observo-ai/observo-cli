@@ -17,10 +17,11 @@ import (
 // which — like the server since OB-1162 — records a (run case, key) once and
 // answers already_linked after that.
 type knownBugServer struct {
-	mu      sync.Mutex
-	linked  map[string]bool // run_case_id|KEY
-	links   []map[string]any
-	linkErr int // non-zero: every link answers this status
+	mu        sync.Mutex
+	linked    map[string]bool // run_case_id|KEY
+	links     []map[string]any
+	linkErr   int  // non-zero: every link answers this status
+	noRunCase bool // the PATCH answers without the run case (an older server)
 }
 
 func (s *knownBugServer) handler() http.Handler {
@@ -31,6 +32,10 @@ func (s *knownBugServer) handler() http.Handler {
 		switch {
 		case r.Method == "PATCH" && strings.Contains(r.URL.Path, "/cases/"):
 			code := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			if s.noRunCase {
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"run_case": map[string]any{"id": "rc-" + code}})
 		case r.Method == "POST" && r.URL.Path == "/api/integrations/jira/issue/link":
 			var b map[string]any
@@ -43,6 +48,13 @@ func (s *knownBugServer) handler() http.Handler {
 			}
 			key, _ := b["issue_key"].(string)
 			if u, _ := b["issue_url"].(string); u != "" {
+				// The project's site is acme; a URL on any other host is
+				// refused, as the server does.
+				if !strings.HasPrefix(strings.ToLower(u), "https://acme.atlassian.net/") {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"code":3,"message":"jira issue url does not belong to this project's Jira site"}`))
+					return
+				}
 				key = strings.ToUpper(u[strings.LastIndex(u, "/")+1:])
 			}
 			id := b["run_case_id"].(string) + "|" + key
@@ -99,6 +111,10 @@ func TestJVMPush_AttachesKnownBugsToFailedAndSkippedOnly(t *testing.T) {
 		"rc-PD-201 https://acme.atlassian.net/browse/PD-742",
 		"rc-PD-202 https://acme.atlassian.net/browse/pd-750",
 		"rc-PD-204 PD-9",
+		// The broken test names PD-9 twice: bare (the project's site) and by
+		// a URL. The client cannot tell they are one site, so it sends both
+		// and the server answers the second already_linked.
+		"rc-PD-204 https://acme.atlassian.net/browse/PD-9",
 	}
 	if got := s.attached(); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("attached:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -108,8 +124,8 @@ func TestJVMPush_AttachesKnownBugsToFailedAndSkippedOnly(t *testing.T) {
 			t.Errorf("link sent without the project: %v", b)
 		}
 	}
-	if !strings.Contains(out, "bugs=3 ") {
-		t.Errorf("summary should count 3 attached: %s", out)
+	if !strings.Contains(out, "bugs=3 ") || !strings.Contains(out, "bug_errors=0 ") {
+		t.Errorf("summary should count 3 attached (the 4th call was already linked): %s", out)
 	}
 
 	out = pushKnownBugs(t, srv.URL, "--project", "PD")
@@ -130,8 +146,9 @@ func TestJVMPush_AKnownBugRefusalDoesNotFailThePush(t *testing.T) {
 
 	out := pushKnownBugs(t, srv.URL, "--project", "PD")
 
-	if !strings.Contains(out, "updated=4") || !strings.Contains(out, "bugs=0 ") || !strings.Contains(out, "errors=3") {
-		t.Errorf("statuses must land and each refusal count once: %s", out)
+	if !strings.Contains(out, "updated=4") || !strings.Contains(out, "bugs=0 ") ||
+		!strings.Contains(out, "bug_errors=4 ") || !strings.Contains(out, " errors=0") {
+		t.Errorf("statuses must land, each refusal count once, and apart from the push's own errors: %s", out)
 	}
 	if !strings.Contains(out, "warn: attach known bug PD-742 to PD-201") {
 		t.Errorf("a refusal must name the bug and the case: %s", out)
@@ -172,6 +189,9 @@ func TestJVMPush_DryRunNamesKnownBugs(t *testing.T) {
 		"--project", "PD", "--dry-run")
 	if err != nil {
 		t.Fatalf("push: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "bugs=4 ") {
+		t.Errorf("a dry run counts every attach it would send: %s", out)
 	}
 	for _, want := range []string{"would attach known bug PD-742 to PD-201", "would attach known bug PD-750 to PD-202", "would attach known bug PD-9 to PD-204"} {
 		if !strings.Contains(out, want) {
@@ -219,5 +239,120 @@ func TestRunImport_AttachesIssueAnnotationsToFailedOnly(t *testing.T) {
 	}
 	if !strings.Contains(out, "bugs=2") {
 		t.Errorf("summary should count 2 attached: %s", out)
+	}
+}
+
+// An older server answers the PATCH without the run case: the bugs cannot be
+// addressed, so each case warns and counts, and nothing is sent.
+func TestJVMPush_NoRunCaseInTheAnswerAttachesNothing(t *testing.T) {
+	s := &knownBugServer{linked: map[string]bool{}, noRunCase: true}
+	srv := httptest.NewServer(s.handler())
+	defer srv.Close()
+
+	out := pushKnownBugs(t, srv.URL, "--project", "PD")
+
+	if len(s.links) != 0 {
+		t.Errorf("nothing can be attached without a run case id: %v", s.links)
+	}
+	if !strings.Contains(out, "bug_errors=3 ") || strings.Count(out, "did not return the run case") != 3 {
+		t.Errorf("each case with bugs must warn and count: %s", out)
+	}
+}
+
+// Two jvm results with one code: the run case ends at the LAST status written,
+// and a bug is shown only if that status is one a bug can explain.
+func TestJVMPush_ABugFollowsTheStatusTheRunCaseEndsAt(t *testing.T) {
+	s := &knownBugServer{linked: map[string]bool{}}
+	srv := httptest.NewServer(s.handler())
+	defer srv.Close()
+
+	mf := filepath.Join(t.TempDir(), "m.json")
+	if err := os.WriteFile(mf, []byte(`{"version":1,"entries":[
+		{"code":"PD-301","fq_name":"a.A#x[1]","result":{"status":"FAIL"},"references":[{"kind":"ticket","value":"PD-742"}]},
+		{"code":"PD-301","fq_name":"a.A#x[2]","result":{"status":"PASS"},"references":[{"kind":"ticket","value":"PD-742"}]},
+		{"code":"PD-302","fq_name":"a.A#y[1]","result":{"status":"PASS"}},
+		{"code":"PD-302","fq_name":"a.A#y[2]","result":{"status":"FAIL"},"references":[{"kind":"ticket","value":"PD-743"}]}
+	]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resetPushFlags()
+	out, err := executeRoot(t, "jvm", "push", "--manifest", mf, "--run", "RUN-1", "--project", "PD",
+		"--api-key", "k", "--base-url", srv.URL)
+	if err != nil {
+		t.Fatalf("push: %v\n%s", err, out)
+	}
+	if got := strings.Join(s.attached(), ","); got != "rc-PD-302 PD-743" {
+		t.Errorf("attached %q; PD-301 ends passed and must get nothing", got)
+	}
+}
+
+func writePlaywrightResults(t *testing.T, body string) (dir, path string) {
+	t.Helper()
+	dir = t.TempDir()
+	path = filepath.Join(dir, "results.json")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir, path
+}
+
+// Two Playwright specs resolving one code (a test generated in a loop): the
+// passing one is written last, so the run case shows passed and gets no bug.
+// And on a multi-project spec only the failing project's annotations count.
+func TestRunImport_ABugFollowsTheResultThatWasWritten(t *testing.T) {
+	resetRunImportFlags()
+	resetRootFlags()
+	s := &knownBugServer{linked: map[string]bool{}}
+	srv := httptest.NewServer(s.handler())
+	defer srv.Close()
+
+	dir, path := writePlaywrightResults(t, `{"suites":[{"title":"loop.spec.ts","specs":[
+	  {"title":"OB-5 deposit usd","ok":false,"tests":[{"status":"unexpected",
+	    "annotations":[{"type":"issue","description":"OB-742"}],
+	    "results":[{"status":"failed","retry":0}]}]},
+	  {"title":"OB-5 deposit eur","ok":true,"tests":[{"status":"expected",
+	    "results":[{"status":"passed","retry":0}]}]},
+	  {"title":"OB-6 checkout","ok":false,"tests":[
+	    {"projectName":"chromium","status":"expected","annotations":[{"type":"issue","description":"OB-800"}],
+	      "results":[{"status":"passed","retry":0}]},
+	    {"projectName":"webkit","status":"unexpected","annotations":[{"type":"issue","description":"OB-801"}],
+	      "results":[{"status":"failed","retry":0}]}]}
+	]}]}`)
+	out, err := executeRoot(t, "--api-key", "k", "--base-url", srv.URL,
+		"run", "import", "--from", "playwright", "--run", "RUN-42", "--project", "OB",
+		"--results-json", path, dir)
+	if err != nil {
+		t.Fatalf("import: %v\n%s", err, out)
+	}
+	if got := strings.Join(s.attached(), ","); got != "rc-OB-6 OB-801" {
+		t.Errorf("attached %q; want only webkit's OB-801 on OB-6\n%s", got, out)
+	}
+}
+
+// --extract-only writes no status, so it attaches nothing — and says so once.
+func TestRunImport_ExtractOnlySaysItAttachesNoBugs(t *testing.T) {
+	resetRunImportFlags()
+	resetRootFlags()
+	s := &knownBugServer{linked: map[string]bool{}}
+	srv := httptest.NewServer(s.handler())
+	defer srv.Close()
+
+	dir, path := writePlaywrightResults(t, `{"suites":[{"title":"a.spec.ts","specs":[
+	  {"title":"OB-1 a","ok":false,"tests":[{"status":"unexpected","annotations":[{"type":"issue","description":"OB-742"}],
+	    "results":[{"status":"failed","retry":0}]}]},
+	  {"title":"OB-2 b","ok":false,"tests":[{"status":"unexpected","annotations":[{"type":"issue","description":"OB-743"}],
+	    "results":[{"status":"failed","retry":0}]}]}
+	]}]}`)
+	out, err := executeRoot(t, "--api-key", "k", "--base-url", srv.URL,
+		"run", "import", "--from", "playwright", "--run", "RUN-42", "--project", "OB", "--extract-only",
+		"--results-json", path, dir)
+	if err != nil {
+		t.Fatalf("import: %v\n%s", err, out)
+	}
+	if len(s.links) != 0 {
+		t.Errorf("extract-only must attach nothing: %v", s.links)
+	}
+	if strings.Count(out, "--extract-only attaches no known bugs") != 1 {
+		t.Errorf("want exactly one note:\n%s", out)
 	}
 }
