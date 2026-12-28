@@ -718,3 +718,87 @@ func TestRunImport_E2E_PlannerGroupDropCountsAsUnknown(t *testing.T) {
 		t.Errorf("precondition_steps_unknown = %v, want 1", summary["precondition_steps_unknown"])
 	}
 }
+
+// OB-1150 with OB-1163: a failed test with a shared step and an `issue`
+// annotation. Its only main step passed, so the verdict is written a second
+// time after the steps (an older server would have promoted the case to
+// passed). Both writes say failed, the status the case ends at, and the known
+// bug is attached once; the P-step is reported by path; and both reports carry
+// both sets of counters.
+func TestRunImport_AFailedTestWithAPStepAndAnIssueAttachesTheBugOnce(t *testing.T) {
+	const results = `{"suites":[{"title":"checkout.spec.ts","specs":[
+	  {"title":"OB-7 checkout","ok":false,"tests":[{"status":"unexpected",
+	    "annotations":[{"type":"issue","description":"OB-742"}],
+	    "results":[{"status":"failed","retry":0,"steps":[
+	      {"title":"P1.1 Open sign-in","category":"test.step"},
+	      {"title":"Pay","category":"test.step"}
+	    ]}]}]}
+	]}]}`
+	for _, jsonMode := range []bool{false, true} {
+		resetRunImportFlags()
+		resetRootFlags()
+		s := &knownBugServer{linked: map[string]bool{}}
+		var mu sync.Mutex
+		var patches []string
+		inner := s.handler()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == "PATCH" {
+				b, _ := io.ReadAll(r.Body)
+				r.Body = io.NopCloser(bytes.NewReader(b))
+				mu.Lock()
+				patches = append(patches, r.URL.Path+" "+string(b))
+				mu.Unlock()
+			}
+			inner.ServeHTTP(w, r)
+		}))
+
+		dir, path := writePlaywrightResults(t, results)
+		args := []string{"--api-key", "k", "--base-url", srv.URL}
+		if jsonMode {
+			args = append(args, "--json")
+		}
+		args = append(args, "run", "import", "--from", "playwright", "--run", "RUN-42",
+			"--project", "OB", "--results-json", path, dir)
+		var stdout, stderr bytes.Buffer
+		rootCmd.SetOut(&stdout)
+		rootCmd.SetErr(&stderr)
+		rootCmd.SetArgs(args)
+		if err := rootCmd.Execute(); err != nil {
+			t.Fatalf("json=%v import: %v\n%s", jsonMode, err, stderr.String())
+		}
+		srv.Close()
+
+		wantPatches := []string{
+			`/api/runs/RUN-42/cases/OB-7 {"status":"failed"}`,
+			`/api/runs/RUN-42/cases/OB-7/steps/1 {"status":"passed"}`,
+			`/api/runs/RUN-42/cases/OB-7/steps/P1.1 {"status":"passed"}`,
+			`/api/runs/RUN-42/cases/OB-7 {"status":"failed"}`,
+		}
+		if got := strings.Join(patches, "\n"); got != strings.Join(wantPatches, "\n") {
+			t.Errorf("json=%v PATCHes:\n%s\nwant:\n%s", jsonMode, got, strings.Join(wantPatches, "\n"))
+		}
+		if got := strings.Join(s.attached(), ","); got != "rc-OB-7 OB-742" {
+			t.Errorf("json=%v attached %q; want OB-742 once on rc-OB-7", jsonMode, got)
+		}
+
+		if jsonMode {
+			var rep map[string]any
+			if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+				t.Fatalf("report: %v\n%s", err, stdout.String())
+			}
+			for k, want := range map[string]float64{
+				"steps_patched": 1, "precondition_steps_patched": 1, "precondition_steps_unknown": 0,
+				"bugs_attached": 1, "bugs_already_linked": 0, "bugs_err": 0,
+			} {
+				if rep[k] != want {
+					t.Errorf("report %s = %v, want %v\n%s", k, rep[k], want, stdout.String())
+				}
+			}
+		} else {
+			want := "imported run=RUN-42 specs=1 resolved=1 skipped=0 attachments=0 errors=0 steps=1 bugs=1 bug_errors=0 p_steps=1 warnings=0\n"
+			if stdout.String() != want {
+				t.Errorf("human report:\n got %q\nwant %q", stdout.String(), want)
+			}
+		}
+	}
+}
