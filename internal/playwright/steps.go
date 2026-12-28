@@ -69,6 +69,9 @@ type StepPlan struct {
 	// step group in this test: the planner's side of what the server
 	// reports as a group path (precondition_steps_unknown).
 	DroppedGroupSteps int
+	// Occurrences is every P-step met, in order, group wrappers and repeats
+	// included: what the title check (OB-1159) compares with the snapshot.
+	Occurrences []PreconditionOccurrence
 }
 
 // IsUserStep reports whether a step is the user's own `test.step`.
@@ -171,7 +174,9 @@ func (pl *planner) collect(steps []TestStep) {
 }
 
 func (pl *planner) add(s *TestStep, path string) {
-	if hasDescendantPath(s.Steps, path+".") {
+	hasSteps := hasDescendantPath(s.Steps, path+".")
+	pl.plan.Occurrences = append(pl.plan.Occurrences, PreconditionOccurrence{Path: path, Title: s.Title, HasSteps: hasSteps})
+	if hasSteps {
 		pl.groups[path] = true
 		pl.collect(s.Steps)
 		// Any failed P-step below counts, a P2 helper called from P1 too:

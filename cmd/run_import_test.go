@@ -880,6 +880,7 @@ func resetRunImportFlags() {
 	riDryRun = false
 	riExtractOnly = false
 	riNoPPaths = false
+	riNoPTitles = false
 	riStateFile = state.DefaultPath
 }
 

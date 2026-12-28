@@ -416,7 +416,11 @@ func TestRunImport_E2E_NoTerminalColourCodesReachTheServer(t *testing.T) {
 
 	sawComment, sawFailure := false, false
 	for _, line := range raw {
-		body := line[strings.Index(line, "{"):]
+		at := strings.Index(line, "{")
+		if at < 0 {
+			continue // a bodiless read (the OB-1159 snapshot GET)
+		}
+		body := line[at:]
 		var m map[string]any
 		if err := json.Unmarshal([]byte(body), &m); err != nil {
 			continue
