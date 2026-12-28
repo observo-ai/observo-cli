@@ -304,7 +304,7 @@ func TestPlanSteps_LeafAndGroupOccurrencesOfOnePathAgreeInEitherOrder(t *testing
 		if len(plan.Precondition) != 1 || plan.Precondition[0].Path != "P1.1" {
 			t.Errorf("%s: P-steps %+v, want only P1.1", name, plan.Precondition)
 		}
-		if len(plan.Warnings) != 1 || !strings.Contains(plan.Warnings[0], "P1 is a step group elsewhere") {
+		if len(plan.Warnings) != 1 || !strings.Contains(plan.Warnings[0], "P1 is a step group in this test") {
 			t.Errorf("%s: warnings %q", name, plan.Warnings)
 		}
 	}
@@ -330,5 +330,23 @@ func TestStripANSI(t *testing.T) {
 	in := "Error: \x1b[2mexpect(\x1b[22m\x1b[31mreceived\x1b[39m) \x1b[1;31mx\x1b[0m"
 	if got, want := StripANSI(in), "Error: expect(received) x"; got != want {
 		t.Errorf("got %q want %q", got, want)
+	}
+}
+
+func TestPlanSteps_SiblingSubPathMakesAGroupInEitherOrder(t *testing.T) {
+	for name, steps := range map[string][]TestStep{
+		"parent first": {step("P1 Login"), step("P1.2 Refresh")},
+		"child first":  {step("P1.2 Refresh"), step("P1 Login")},
+		"grandchild":   {step("P1 Login"), step("P1.2.1 Deep")},
+	} {
+		plan := PlanSteps(steps)
+		for _, p := range plan.Precondition {
+			if p.Path == "P1" {
+				t.Errorf("%s: P1 sent as a leaf: %+v", name, plan.Precondition)
+			}
+		}
+		if len(plan.Precondition) != 1 {
+			t.Errorf("%s: %+v", name, plan.Precondition)
+		}
 	}
 }

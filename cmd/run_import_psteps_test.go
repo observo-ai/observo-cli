@@ -462,3 +462,157 @@ func TestRunImport_E2E_ColourCodeCannotSplitASecretPastTheRedactor(t *testing.T)
 	}
 	t.Error("no PATCH for step 3")
 }
+
+// verdictServer models the case-status writes the server makes, so a test can
+// assert the verdict a run case ends with (server/gapi, OB-1143):
+//   - PATCH …/cases/{code} sets the status;
+//   - a failed step of the case sets the case to failed, whatever it was;
+//   - a failed shared step (…/steps/P…) takes a passed case to in_progress.
+type verdictServer struct {
+	mu      sync.Mutex
+	verdict map[string]string
+	calls   []string
+}
+
+func (v *verdictServer) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(b, &body)
+		st, _ := body["status"].(string)
+		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/runs/RUN-42/cases/"), "/")
+		v.mu.Lock()
+		v.calls = append(v.calls, r.Method+" "+r.URL.Path+" "+st)
+		code := parts[0]
+		switch {
+		case r.Method != "PATCH":
+		case len(parts) == 1:
+			v.verdict[code] = st
+		case len(parts) == 3 && strings.HasPrefix(parts[2], "P"):
+			if st == "failed" && v.verdict[code] == "passed" {
+				v.verdict[code] = "in_progress"
+			}
+		case len(parts) == 3:
+			if st == "failed" {
+				v.verdict[code] = "failed"
+			}
+		}
+		v.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("{}"))
+	})
+}
+
+func oneSpecResults(code, status, steps string) string {
+	return `{"config": {"rootDir": ""}, "suites": [{"title": "s", "specs": [{
+		"title": "` + code + ` t", "ok": true,
+		"tests": [{"results": [{"status": "` + status + `", "steps": [` + steps + `]}]}]
+	}]}]}`
+}
+
+func importVerdict(t *testing.T, results string) (*verdictServer, map[string]any) {
+	t.Helper()
+	v := &verdictServer{verdict: map[string]string{}}
+	srv := httptest.NewServer(v.handler())
+	defer srv.Close()
+	summary, _ := runImportAgainst(t, srv.URL, results)
+	return v, summary
+}
+
+// MEDIUM (review round 2 #1): a test that passed although a step's error was
+// caught keeps its passed verdict; the step is still recorded as failed.
+func TestRunImport_E2E_CaughtStepErrorKeepsThePassedVerdict(t *testing.T) {
+	v, _ := importVerdict(t, oneSpecResults("OB-7", "passed",
+		`{"title": "Flaky probe", "error": {"message": "probe failed"}}, {"title": "After"}`))
+	if got := v.verdict["OB-7"]; got != "passed" {
+		t.Errorf("verdict = %q, want passed; calls:\n%s", got, strings.Join(v.calls, "\n"))
+	}
+	if !strings.Contains(strings.Join(v.calls, "\n"), "/steps/1 failed") {
+		t.Errorf("the failed step must still be recorded as failed:\n%s", strings.Join(v.calls, "\n"))
+	}
+}
+
+func TestRunImport_E2E_TimeoutInsideAStepKeepsTheBlockedVerdict(t *testing.T) {
+	v, _ := importVerdict(t, oneSpecResults("OB-7", "timedOut",
+		`{"title": "Slow", "error": {"message": "Test timeout of 1500ms exceeded."}}`))
+	if got := v.verdict["OB-7"]; got != "blocked" {
+		t.Errorf("verdict = %q, want blocked; calls:\n%s", got, strings.Join(v.calls, "\n"))
+	}
+}
+
+func TestRunImport_E2E_FailedSharedStepKeepsThePassedVerdict(t *testing.T) {
+	v, _ := importVerdict(t, oneSpecResults("OB-7", "passed",
+		`{"title": "P1.1 Login", "error": {"message": "caught"}}, {"title": "Do it"}`))
+	if got := v.verdict["OB-7"]; got != "passed" {
+		t.Errorf("verdict = %q, want passed; calls:\n%s", got, strings.Join(v.calls, "\n"))
+	}
+}
+
+// A failed test is not PATCHed twice: the steps cannot move a failed verdict.
+func TestRunImport_E2E_FailedTestWritesItsVerdictOnce(t *testing.T) {
+	v, _ := importVerdict(t, oneSpecResults("OB-7", "failed",
+		`{"title": "Pay", "error": {"message": "declined"}}`))
+	n := 0
+	for _, c := range v.calls {
+		if strings.HasSuffix(strings.Fields(c)[1], "/cases/OB-7") {
+			n++
+		}
+	}
+	if n != 1 || v.verdict["OB-7"] != "failed" {
+		t.Errorf("case PATCHes = %d, verdict %q:\n%s", n, v.verdict["OB-7"], strings.Join(v.calls, "\n"))
+	}
+}
+
+// LOW (round 2 #2): a skipped test sends no step status. A step that ran
+// before test.skip(), or a test.step.skip(), has no error and would import as
+// passed.
+func TestRunImport_E2E_SkippedTestSendsNoSteps(t *testing.T) {
+	v, summary := importVerdict(t, oneSpecResults("OB-7", "skipped",
+		`{"title": "Ran first"}, {"title": "P1.1 Login"}`))
+	for _, c := range v.calls {
+		if strings.Contains(c, "/steps/") {
+			t.Errorf("skipped test sent a step: %s", c)
+		}
+	}
+	if v.verdict["OB-7"] != "skipped" || summary["steps_patched"] != float64(0) {
+		t.Errorf("verdict %q, summary %v", v.verdict["OB-7"], summary)
+	}
+}
+
+// LOW (round 2 #3): every warning is redacted, the unknown-path one included,
+// and still names its case.
+func TestRunImport_E2E_WarningsAreRedacted(t *testing.T) {
+	ms := &mockServer{}
+	srv := httptest.NewServer(ms.handler(t, func(c mockCall) (int, any) {
+		if strings.Contains(c.Path, "/steps/P9") {
+			return http.StatusNotFound, grpcErr(5, "precondition step not found in this run case")
+		}
+		return http.StatusOK, map[string]any{}
+	}))
+	defer srv.Close()
+	summary, stderr := runImportAgainst(t, srv.URL, oneSpecResults("OB-7", "passed",
+		`{"title": "P9 login with token=abc123"}`))
+	warnings, _ := summary["warnings"].([]any)
+	if len(warnings) != 1 || warnings[0] != "OB-7: <redacted by observo>" {
+		t.Errorf("warnings = %v", warnings)
+	}
+	if strings.Contains(stderr, "abc123") {
+		t.Errorf("secret printed: %s", stderr)
+	}
+}
+
+// LOW (round 2 #4): P1 is a group when P1.2 is reported anywhere in the test,
+// not only inside P1's own step.
+func TestRunImport_E2E_SiblingSubPathMakesAGroup(t *testing.T) {
+	v, summary := importVerdict(t, oneSpecResults("OB-7", "passed",
+		`{"title": "P1 Login", "error": {"message": "x"}}, {"title": "P1.2 Refresh token"}`))
+	for _, c := range v.calls {
+		if strings.HasSuffix(strings.Fields(c)[1], "/steps/P1") {
+			t.Errorf("P1 is a group and must not be sent: %s", c)
+		}
+	}
+	warnings, _ := summary["warnings"].([]any)
+	if len(warnings) != 1 || !strings.Contains(warnings[0].(string), "P1 is a step group in this test") {
+		t.Errorf("warnings = %v", warnings)
+	}
+}

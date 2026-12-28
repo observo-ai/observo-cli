@@ -330,7 +330,22 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 		} else {
 			plan = playwright.PlanSteps(final.Steps)
 		}
-		if !riExtractOnly {
+		// The case verdict is the importer's, from the test's final status,
+		// and it must be the last word. On the server a failed step sets the
+		// case to failed (any verdict), and a failed shared step takes a
+		// passed case back to in_progress. A test can pass with a failed
+		// step (an error caught in user code: test.step(…).catch(…)) or end
+		// blocked with one (a timeout hit inside the step). The steps are
+		// sent as they were, so the step record stays true, and the case
+		// verdict is written again afterwards when a failed step was
+		// written under a verdict that is not failed. With no such step
+		// the requests are the same as before.
+		//
+		// A skipped test sends no step status: Playwright writes a step
+		// with no error for a step that ran before test.skip() and for a
+		// test.step.skip(), and either would import as passed.
+		reassert := false
+		if !riExtractOnly && status != "skipped" {
 			for _, step := range plan.Main {
 				if !riDryRun {
 					if err := client.UpdateRunCaseStep(ctx, api.UpdateRunCaseStepRequest{
@@ -349,15 +364,26 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 					// JSON before promoting a real import. (Same pattern
 					// applies to AttachmentsOK below.)
 					summary.StepsPatched++
+					if step.Status == "failed" && status != "failed" {
+						reassert = true
+					}
 				} else {
 					fmt.Fprintf(stderr, "would PATCH %s step %d status=%s\n", code, step.Index, step.Status)
 				}
 			}
 			for _, step := range plan.Precondition {
-				importPreconditionStep(ctx, client, stderr, runID, code, step, redact, &summary, &pSteps)
+				if importPreconditionStep(ctx, client, stderr, runID, code, step, redact, &summary, &pSteps) &&
+					step.Status == "failed" && status != "failed" {
+					reassert = true
+				}
 			}
 			for _, w := range plan.Warnings {
-				warnf(stderr, &summary, "%s: %s", code, redact.Apply(w))
+				warnf(stderr, &summary, redact, code, "%s", w)
+			}
+		}
+		if reassert {
+			if err := client.EnsureAndUpdateRunCase(ctx, runID, code, status, ""); err != nil {
+				fmt.Fprintf(stderr, "%s: PATCH case status after its steps: %v\n", code, err)
 			}
 		}
 
@@ -460,7 +486,7 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 	})
 
 	if summary.PreconditionStepsUnsupported > 0 {
-		warnf(stderr, &summary,
+		warnf(stderr, &summary, redact, "",
 			"the server does not accept precondition paths (P1.2): %d P-step result(s) were not imported; the case's own steps were. Upgrade the Observo server to record them",
 			summary.PreconditionStepsUnsupported)
 	}
@@ -705,14 +731,14 @@ func importPreconditionStep(
 	redact *playwright.Redactor,
 	summary *importSummary,
 	st *preconditionStepState,
-) {
+) (wrote bool) {
 	if riDryRun {
 		fmt.Fprintf(stderr, "would PATCH %s step %s status=%s\n", code, step.Path, step.Status)
-		return
+		return false
 	}
 	if st.unsupported {
 		summary.PreconditionStepsUnsupported++
-		return
+		return false
 	}
 	err := client.UpdateRunCasePreconditionStep(ctx, api.UpdateRunCasePreconditionStepRequest{
 		RunID:     runID,
@@ -723,35 +749,43 @@ func importPreconditionStep(
 	})
 	if err == nil {
 		summary.PreconditionStepsPatched++
-		return
+		return true
 	}
 	switch api.ClassifyPreconditionStepError(err) {
 	case api.PreconditionStepErrUnknownPath:
 		summary.PreconditionStepsUnknown++
-		warnf(stderr, summary, "%s: step %q: the run case has no precondition step %s; skipped", code, step.Title, step.Path)
+		warnf(stderr, summary, redact, code, "step %q: the run case has no precondition step %s; skipped", step.Title, step.Path)
 	case api.PreconditionStepErrGroupPath:
 		summary.PreconditionStepsUnknown++
 		if step.Status == "failed" {
 			// A group helper that failed before any of its steps ran has no
 			// P-step below it in results.json, so it looked like a leaf.
 			// Its steps may well be titled P1.1 …; they just never ran.
-			warnf(stderr, summary, "%s: step group %s failed before any of its steps ran, so none of them is marked failed: %s",
-				code, step.Path, redact.Apply(playwright.FirstLine(step.Comment)))
-			return
+			warnf(stderr, summary, redact, code, "step group %s failed before any of its steps ran, so none of them is marked failed: %s",
+				step.Path, playwright.FirstLine(step.Comment))
+			return false
 		}
-		warnf(stderr, summary, "%s: step %q: %s is a step group, whose status comes from its steps; title its steps %s.1, %s.2 … to report them; skipped",
-			code, step.Title, step.Path, step.Path, step.Path)
+		warnf(stderr, summary, redact, code, "step %q: %s is a step group, whose status comes from its steps; title its steps %s.1, %s.2 … to report them; skipped",
+			step.Title, step.Path, step.Path, step.Path)
 	case api.PreconditionStepErrUnsupported:
 		st.unsupported = true
 		summary.PreconditionStepsUnsupported++
 	default:
 		fmt.Fprintf(stderr, "%s step %s: PATCH: %v\n", code, step.Path, err)
 	}
+	return false
 }
 
-// warnf records a warning in the summary and prints it.
-func warnf(stderr io.Writer, summary *importSummary, format string, args ...any) {
-	msg := fmt.Sprintf(format, args...)
+// warnf records a warning in the summary and prints it. Every warning goes
+// through the redactor here, once, because warnings end up in CI logs and in
+// the --json report: a step title or error message quoted in one may carry a
+// secret. The short code is put in front after redaction, so a redacted
+// warning still says which case it is about. code "" means no prefix.
+func warnf(stderr io.Writer, summary *importSummary, redact *playwright.Redactor, code, format string, args ...any) {
+	msg := redact.Apply(fmt.Sprintf(format, args...))
+	if code != "" {
+		msg = code + ": " + msg
+	}
 	summary.Warnings = append(summary.Warnings, msg)
 	fmt.Fprintf(stderr, "warning: %s\n", msg)
 }

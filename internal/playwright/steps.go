@@ -208,9 +208,27 @@ func hasFailedDescendantPath(steps []TestStep, prefix string) bool {
 	return false
 }
 
-// finish drops the leaf entries of paths that were a group somewhere in the
-// test, so the outcome does not depend on which occurrence came first.
+// finish drops the leaf entries of paths that are a group anywhere in the
+// test, so the outcome does not depend on which occurrence came first or on
+// where a group's steps were nested.
 func (pl *planner) finish() StepPlan {
+	// A path is also a group when another path reported anywhere in the test
+	// extends it (P1 and a separate P1.2): the server decides by the path
+	// set, not by where the helper happened to nest its steps.
+	for _, p := range pl.plan.Precondition {
+		for _, q := range pl.plan.Precondition {
+			if strings.HasPrefix(q.Path, p.Path+".") {
+				pl.groups[p.Path] = true
+				break
+			}
+		}
+	}
+	for g := range pl.groups {
+		for parent := g; strings.Contains(parent, "."); {
+			parent = parent[:strings.LastIndex(parent, ".")]
+			pl.groups[parent] = true
+		}
+	}
 	if len(pl.groups) == 0 {
 		return pl.plan
 	}
@@ -222,7 +240,7 @@ func (pl *planner) finish() StepPlan {
 		}
 		if p.Status == "failed" {
 			pl.plan.Warnings = append(pl.plan.Warnings, fmt.Sprintf(
-				"%s is a step group elsewhere in this test, so its failed step %q is not sent; its steps' own results are: %s",
+				"%s is a step group in this test (steps under it are reported), so its failed step %q is not sent: %s",
 				p.Path, p.Title, firstLine(p.Comment)))
 		}
 	}

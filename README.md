@@ -180,6 +180,18 @@ order it ran. Nested steps are not numbered.
 > report (only case statuses and attachments). After upgrading, the steps of
 > your cases get statuses on import.
 
+The case's status always comes from the test's final result (passed,
+failed, skipped, or blocked for a timeout or interruption), not from its
+steps. A step's own result is still recorded as it was. So a test that
+passes after catching a step's error (`test.step(…).catch(…)`) is passed,
+with that step recorded as failed. A test that times out during a step is
+blocked, with that step recorded as failed.
+
+A skipped test sends no step statuses. Playwright's JSON report gives a step
+that ran before `test.skip()` no error, so it would import as passed. A
+`test.step.skip(…)` inside a test that did run cannot be told from a passed
+step in that report, so it imports as passed.
+
 Shared steps (the step groups in a case's Preconditions) are reported by
 their path. A `test.step` whose title starts with a path sets the status of
 the shared step at that path in the run case, and takes no step number:
@@ -211,6 +223,8 @@ export async function loginAndToken(page) {
   body), or before any of them ran, is a warning naming the group. No step is
   marked failed for it, because which step was running is not known. The
   case status still says failed.
+- A path is a group when any path reported in the test extends it, even
+  outside its own step (`P1` and a separate `P1.2`).
 - The same path reported twice is sent once, as failed if either failed.
 - A path the run case does not have is a warning in the report
   (`precondition_steps_unknown`, `warnings` in `--json`); the import goes
