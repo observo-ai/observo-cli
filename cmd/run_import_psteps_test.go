@@ -229,7 +229,7 @@ func TestRunImport_E2E_StepsWithoutPathsAreNumberedAsBefore(t *testing.T) {
 
 func TestSummaryHuman_UnchangedWithoutPathSteps(t *testing.T) {
 	s := importSummary{Run: "RUN-1", TotalSpecs: 2, ResolvedCases: 1, StepsPatched: 3}
-	if got := summaryHuman(s); got != "imported run=RUN-1 specs=2 resolved=1 skipped=0 attachments=0 errors=0 steps=3" {
+	if got := summaryHuman(s); got != "imported run=RUN-1 specs=2 resolved=1 skipped=0 attachments=0 errors=0 steps=3 bugs=0 bug_errors=0" {
 		t.Errorf("human summary changed: %q", got)
 	}
 	s.PreconditionStepsPatched = 2
@@ -254,7 +254,10 @@ func rawServer(t *testing.T, calls *[]string, mu *sync.Mutex) *httptest.Server {
 
 // Captured from the v0.12.2 binary (git d10b0b2) importing pStepResultsJSON
 // against a recording server: the requests, the --json report and the human
-// line. --no-precondition-paths must reproduce them byte for byte.
+// line. --no-precondition-paths must reproduce them byte for byte. The report
+// was re-captured from the v0.13.0 binary (git 40d88ad, OB-1163), the last
+// release before OB-1150: it adds the known-bug counters, and the requests
+// are v0.12.2's unchanged.
 var v0122Requests = []string{
 	`PATCH /api/runs/RUN-42/cases/OB-7 {"status":"failed"}`,
 	`PATCH /api/runs/RUN-42/cases/OB-7/steps/1 {"status":"passed"}`,
@@ -266,6 +269,9 @@ var v0122Requests = []string{
 const v0122JSONReport = `{
   "attachments_err": 0,
   "attachments_ok": 0,
+  "bugs_already_linked": 0,
+  "bugs_attached": 0,
+  "bugs_err": 0,
   "dry_run": false,
   "project": "proj-uuid",
   "resolved_cases": 1,
@@ -277,7 +283,7 @@ const v0122JSONReport = `{
 }
 `
 
-const v0122HumanLine = "imported run=RUN-42 specs=1 resolved=1 skipped=0 attachments=0 errors=0 steps=4\n"
+const v0122HumanLine = "imported run=RUN-42 specs=1 resolved=1 skipped=0 attachments=0 errors=0 steps=4 bugs=0 bug_errors=0\n"
 
 func TestRunImport_E2E_NoPreconditionPathsIsByteIdenticalToV0122(t *testing.T) {
 	for _, jsonMode := range []bool{true, false} {

@@ -1,0 +1,14 @@
+{
+  "name": "legacy refund",
+  "fullName": "api.pd.RefundTest.legacy",
+  "status": "broken",
+  "labels": [
+    {"name": "testClass", "value": "api.pd.RefundTest"},
+    {"name": "testMethod", "value": "legacy"}
+  ],
+  "links": [
+    {"name": "PD-204", "type": "tms"},
+    {"name": "pd-9", "type": "issue"},
+    {"name": "PD-9", "type": "custom", "url": "https://acme.atlassian.net/browse/PD-9"}
+  ]
+}
