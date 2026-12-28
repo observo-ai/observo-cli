@@ -182,6 +182,7 @@ func jvmPushExec(cmd *cobra.Command, args []string) error {
 		// Known bugs (OB-1163): recorded with the status just written, and
 		// attached after the loop on the status the run case ENDS at.
 		pending.record(*e.Code, runCase.ID, status, knownbugs.FromReferences(e.References))
+		pending.recordUnreadable(*e.Code, knownbugs.UnreadableTickets(e.References))
 
 		// Per-case HTTP-traffic evidence.
 		if ex := httpEv[e.FQName]; len(ex) > 0 {

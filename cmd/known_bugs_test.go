@@ -356,3 +356,72 @@ func TestRunImport_ExtractOnlySaysItAttachesNoBugs(t *testing.T) {
 		t.Errorf("want exactly one note:\n%s", out)
 	}
 }
+
+// The run case keeps the last writer's bugs, not every writer's: a passing
+// result's annotation is not the known cause of a later failure.
+func TestRunImport_APassingResultsBugIsNotALaterFailuresCause(t *testing.T) {
+	resetRunImportFlags()
+	resetRootFlags()
+	s := &knownBugServer{linked: map[string]bool{}}
+	srv := httptest.NewServer(s.handler())
+	defer srv.Close()
+
+	dir, path := writePlaywrightResults(t, `{"suites":[{"title":"loop.spec.ts","specs":[
+	  {"title":"OB-5 deposit usd","ok":true,"tests":[{"status":"expected",
+	    "annotations":[{"type":"issue","description":"OB-742"}],
+	    "results":[{"status":"passed","retry":0}]}]},
+	  {"title":"OB-5 deposit eur","ok":false,"tests":[{"status":"unexpected",
+	    "results":[{"status":"failed","retry":0}]}]}
+	]}]}`)
+	out, err := executeRoot(t, "--api-key", "k", "--base-url", srv.URL,
+		"run", "import", "--from", "playwright", "--run", "RUN-42", "--project", "OB",
+		"--results-json", path, dir)
+	if err != nil {
+		t.Fatalf("import: %v\n%s", err, out)
+	}
+	if len(s.links) != 0 {
+		t.Errorf("OB-742 belonged to the passing result: %v", s.links)
+	}
+}
+
+// A dry run of --extract-only previews what the real run does: no attach.
+func TestRunImport_DryRunExtractOnlyPreviewsNoAttach(t *testing.T) {
+	resetRunImportFlags()
+	resetRootFlags()
+	dir, path := writePlaywrightResults(t, `{"suites":[{"title":"a.spec.ts","specs":[
+	  {"title":"OB-1 a","ok":false,"tests":[{"status":"unexpected","annotations":[{"type":"issue","description":"OB-742"}],
+	    "results":[{"status":"failed","retry":0}]}]}
+	]}]}`)
+	out, err := executeRoot(t, "run", "import", "--from", "playwright", "--run", "RUN-42", "--project", "OB",
+		"--extract-only", "--dry-run", "--results-json", path, dir)
+	if err != nil {
+		t.Fatalf("import: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "would attach known bug") || !strings.Contains(out, "bugs=0 ") ||
+		!strings.Contains(out, "--extract-only attaches no known bugs") {
+		t.Errorf("dry-run extract-only must preview no attach:\n%s", out)
+	}
+}
+
+// A ticket whose URL cannot be sent is named, not silently dropped.
+func TestJVMPush_AnUnreadableTicketURLIsNamed(t *testing.T) {
+	s := &knownBugServer{linked: map[string]bool{}}
+	srv := httptest.NewServer(s.handler())
+	defer srv.Close()
+
+	mf := filepath.Join(t.TempDir(), "m.json")
+	if err := os.WriteFile(mf, []byte(`{"version":1,"entries":[
+		{"code":"PD-401","fq_name":"a.A#x","result":{"status":"FAIL"},"references":[{"kind":"ticket","value":"PD-742","url":"http://jira.corp/browse/PD-742"}]}
+	]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resetPushFlags()
+	out, err := executeRoot(t, "jvm", "push", "--manifest", mf, "--run", "RUN-1", "--project", "PD",
+		"--api-key", "k", "--base-url", srv.URL)
+	if err != nil {
+		t.Fatalf("push: %v\n%s", err, out)
+	}
+	if len(s.links) != 0 || !strings.Contains(out, "issue http://jira.corp/browse/PD-742 is not an https Jira issue URL") {
+		t.Errorf("want nothing sent and the URL named:\n%s", out)
+	}
+}

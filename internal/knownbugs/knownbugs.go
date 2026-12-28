@@ -136,6 +136,23 @@ func FromReferences(refs []jvm.Reference) []Bug {
 	return out
 }
 
+// UnreadableTickets names the @Issue tickets FromReferences dropped because
+// their URL is not a Jira issue URL it can send (http, a self-hosted Jira, an
+// other tracker's slug) — so a push can say why a ticket it carries was not
+// attached, rather than report nothing.
+func UnreadableTickets(refs []jvm.Reference) []string {
+	var out []string
+	for _, r := range refs {
+		if r.Kind != jvm.RefKindTicket || strings.TrimSpace(r.URL) == "" {
+			continue
+		}
+		if _, ok := fromURL(r.URL); !ok {
+			out = append(out, r.URL)
+		}
+	}
+	return out
+}
+
 // Annotation is a Playwright test annotation: `{ type: 'issue', description }`.
 type Annotation struct {
 	Type        string

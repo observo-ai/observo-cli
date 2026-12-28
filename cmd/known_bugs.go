@@ -16,8 +16,8 @@ type knownBugTally struct {
 	Errors        int // refused or failed; kept apart from the command's own errors
 }
 
-// pendingBugs collects a code's known bugs across every result that wrote it,
-// and the status written LAST. Two results can share a code (a Playwright spec
+// pendingBugs keeps, per code, the status written LAST and that result's own
+// bugs. Two results can share a code (a Playwright spec
 // generated in a loop, a parametrized JVM method), and the run case ends at
 // the last writer's status — so whether a bug is shown is decided on that, once
 // every result is in, never on the one result that happened to fail.
@@ -27,9 +27,10 @@ type pendingBugs struct {
 }
 
 type pendingCase struct {
-	runCaseID string
-	status    string
-	bugs      []knownbugs.Bug
+	runCaseID  string
+	status     string
+	bugs       []knownbugs.Bug
+	unreadable []string
 }
 
 // record notes that code's run case was written with status, carrying bugs.
@@ -46,8 +47,18 @@ func (p *pendingBugs) record(code, runCaseID, status string, bugs []knownbugs.Bu
 	if runCaseID != "" {
 		c.runCaseID = runCaseID
 	}
+	// The last writer's status AND its bugs: a passing result's annotation is
+	// not the known cause of a later result's failure.
 	c.status = status
-	c.bugs = append(c.bugs, bugs...)
+	c.bugs = bugs
+	c.unreadable = nil
+}
+
+// recordUnreadable notes tickets of code's last writer that cannot be sent.
+func (p *pendingBugs) recordUnreadable(code string, urls []string) {
+	if c, ok := p.byCode[code]; ok {
+		c.unreadable = urls
+	}
 }
 
 // anyAttachable reports whether some code would get a bug on its final status.
@@ -65,7 +76,13 @@ func (p *pendingBugs) flush(ctx context.Context, client *api.Client, stderr io.W
 	project string, dryRun bool, t *knownBugTally) {
 	for _, code := range p.order {
 		c := p.byCode[code]
-		if len(c.bugs) == 0 || !knownbugs.Explains(c.status) {
+		if !knownbugs.Explains(c.status) {
+			continue
+		}
+		for _, u := range c.unreadable {
+			fmt.Fprintf(stderr, "note: %s: issue %s is not an https Jira issue URL, so it was not attached\n", code, u)
+		}
+		if len(c.bugs) == 0 {
 			continue
 		}
 		if !dryRun && c.runCaseID == "" {

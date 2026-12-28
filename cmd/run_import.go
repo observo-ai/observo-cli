@@ -310,14 +310,15 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 			}
 		}
 		switch {
-		case riDryRun:
-			pendingBugs.record(code, "", status, knownbugs.FromAnnotations(specAnnotations(spec, final)))
 		case riExtractOnly:
-			// No PATCH ran, so there is no run case to attach to: the live
-			// reporter that owns status owns known bugs too.
+			// First, as in the switch above, so a dry run of it previews no
+			// attach. No PATCH ran, so there is no run case to attach to:
+			// the live reporter that owns status owns known bugs too.
 			if bugs := knownbugs.FromAnnotations(specAnnotations(spec, final)); len(bugs) > 0 && knownbugs.Explains(status) {
 				extractOnlyBugs = true
 			}
+		case riDryRun:
+			pendingBugs.record(code, "", status, knownbugs.FromAnnotations(specAnnotations(spec, final)))
 		}
 
 		// Top-level test.step → run-case step PATCH (1-based). Mirrors
