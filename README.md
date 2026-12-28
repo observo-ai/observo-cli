@@ -173,6 +173,13 @@ not fail.
 Each top-level `test.step` is reported as the case's step 1, 2, 3 … in the
 order it ran. Nested steps are not numbered.
 
+> **Changed in v0.13.0:** step statuses are now imported from the
+> `results.json` that Playwright's own JSON reporter writes. Up to v0.12.2
+> the importer only recognised steps carrying a `category` field, which that
+> reporter does not write, so it sent no step statuses at all from a real
+> report (only case statuses and attachments). After upgrading, the steps of
+> your cases get statuses on import.
+
 Shared steps (the step groups in a case's Preconditions) are reported by
 their path. A `test.step` whose title starts with a path sets the status of
 the shared step at that path in the run case, and takes no step number:
@@ -191,15 +198,29 @@ export async function loginAndToken(page) {
   (`P1`, `P1.2`, `P10.3.1`), followed by a space, a colon or the end of the
   title (`P1.2. Refresh` works too). `Prepare data`, `P2P transfer`,
   `P1-2 …` and lower-case `p1.2 …` are ordinary step titles.
-- P-steps are found at any depth, including inside a numbered step and in
-  hooks. A P-step with P-steps inside it is a group: its status comes from
-  its steps, so only those are sent.
+- P-steps are found at any depth, including inside a numbered step.
+  Playwright's JSON reporter leaves out steps run in hooks (`beforeEach`,
+  `beforeAll`), so a helper called from a hook reports nothing; call it at
+  the start of the test instead.
+- A P-step with a P-step under its own path inside it (`P1` around `P1.2`)
+  is a group: its status comes from its steps, so only those are sent. A
+  P-step around an unrelated path (`P1` calling a `P2` helper) is sent as a
+  step, and so is the inner one. A path that is a group anywhere in a test
+  is a group for the whole test.
+- A group that fails outside its steps (an `expect` in the helper's own
+  body), or before any of them ran, is a warning naming the group. No step is
+  marked failed for it, because which step was running is not known. The
+  case status still says failed.
 - The same path reported twice is sent once, as failed if either failed.
 - A path the run case does not have is a warning in the report
   (`precondition_steps_unknown`, `warnings` in `--json`); the import goes
   on. Against a server without shared-step support, the P-steps are counted
   in `precondition_steps_unsupported` with one warning, and everything else
   imports as before.
+- `--no-precondition-paths` turns all of this off: every top-level step is
+  numbered, whatever its title, nothing is sent by path, and the `--json`
+  report has the v0.12.2 keys only. Use it if your step titles start with
+  `P<number>` for another reason.
 
 ### What gets uploaded per failed case
 

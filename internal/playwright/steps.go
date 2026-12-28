@@ -1,6 +1,7 @@
 package playwright
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 )
@@ -61,88 +62,205 @@ type PreconditionStepResult struct {
 type StepPlan struct {
 	Main         []MainStepResult
 	Precondition []PreconditionStepResult
+	// Warnings are failures the plan could not give to any step, for the
+	// import report. They carry no short code; the caller prefixes it.
+	Warnings []string
 }
 
-// PlanSteps splits a test result's steps into the case's own steps and the
-// shared step occurrences.
+// IsUserStep reports whether a step is the user's own `test.step`.
 //
-// Main steps are unchanged from before OB-1150 for any step without a path
-// prefix: every TOP-LEVEL step of category "test.step" is a main step, numbered
-// 1, 2, 3 in order, and nested test.steps are not main steps. The one change is
-// that a top-level step titled with a path is a P-step and does NOT take a
-// number, so a setup helper wrapped in `test.step('P1 …')` does not shift the
-// numbers of the steps after it.
-//
-// P-steps are found at any depth: inside a P-step (a group's helper calling
-// its steps' helpers), inside a main step (a helper called mid-test) and
-// inside non-test.step nodes such as hooks. A P-step that has P-steps below it
-// is a container (a group: its status is derived on the server and cannot be
-// set), so only its P-descendants are reported; a P-step with none is reported
-// itself. When the same path occurs more than once, it is reported once, at
-// its first position, as failed if any occurrence failed (the first failure's
-// message is the comment).
-func PlanSteps(steps []TestStep) StepPlan {
+// Playwright's JSON reporter writes NO category: it keeps only the steps of
+// category "test.step" and serialises each as {title, duration, error, steps}
+// (checked against a real report from Playwright 1.60.0, kept as
+// testdata/results-real-psteps.json). So on a real results.json every step
+// is a user step with an empty Category. A category that IS present
+// (hand-written or other producers) is honoured: only "test.step" is a user
+// step, and expect / hook / fixture / pw:api are not.
+func IsUserStep(s *TestStep) bool {
+	return s.Category == "test.step" || s.Category == ""
+}
+
+// PlanStepsByNumber is the step mapping of v0.12.2 and of
+// --no-precondition-paths: every top-level user step is a main step, numbered
+// 1, 2, 3 in order, whatever its title; nested steps are not numbered; no
+// step is reported by path.
+func PlanStepsByNumber(steps []TestStep) StepPlan {
 	var plan StepPlan
-	seen := map[string]int{} // path → index in plan.Precondition
 	idx := 0
 	for i := range steps {
 		s := &steps[i]
-		if s.Category != "test.step" {
-			collectPreconditionSteps(s.Steps, &plan, seen)
-			continue
-		}
-		if path, ok := PreconditionPath(s.Title); ok {
-			addPreconditionStep(s, path, &plan, seen)
+		if !IsUserStep(s) {
 			continue
 		}
 		idx++
 		plan.Main = append(plan.Main, MainStepResult{StepResult: resultOf(s), Index: idx})
-		collectPreconditionSteps(s.Steps, &plan, seen)
 	}
 	return plan
 }
 
-func collectPreconditionSteps(steps []TestStep, plan *StepPlan, seen map[string]int) {
+// PlanSteps splits a test result's steps into the case's own steps and the
+// shared step occurrences (P-steps).
+//
+// Main steps: every TOP-LEVEL user step without a path prefix, numbered 1, 2,
+// 3 in order; nested steps are not numbered. Without any path-titled step this
+// is exactly PlanStepsByNumber. A top-level step titled with a path is a
+// P-step and takes NO number, so a setup helper wrapped in `test.step('P1 …')`
+// does not shift the numbers of the steps after it.
+//
+// P-steps are found at any depth of the step tree: inside a P-step (a group's
+// helper calling its steps' helpers) and inside a main step (a helper called
+// mid-test). Playwright's JSON reporter drops hook steps, so a step run in a
+// beforeEach is not in results.json at all; a producer that does keep hook
+// nodes gets their P-steps found too.
+//
+// Groups. A P-step is a group occurrence when it has a P-step below it whose
+// path extends its own (P1 above P1.2 or P1.2.1). A group's status is derived
+// on the server, so the group is not sent; its descendants are. A P-step whose
+// P-descendants all have unrelated paths (P1 calling a P2 helper) is a leaf:
+// it is sent, and so are they. A group that failed while none of its reported
+// descendants failed (an expect in the helper's own body, or an error between
+// its steps) is not pinned on any step, because which step was running is not
+// known; it becomes a warning naming the group.
+//
+// Repeats. A path occurring more than once is sent once, at its first
+// position, as failed if any occurrence failed (the first failure's message is
+// the comment). A path seen as a group in ANY occurrence is a group for the
+// whole test: its leaf occurrences are not sent, whichever order they came in,
+// and a failed one becomes a warning.
+func PlanSteps(steps []TestStep) StepPlan {
+	pl := &planner{seen: map[string]int{}, groups: map[string]bool{}}
+	idx := 0
 	for i := range steps {
 		s := &steps[i]
-		if s.Category == "test.step" {
+		if !IsUserStep(s) {
+			pl.collect(s.Steps)
+			continue
+		}
+		if path, ok := PreconditionPath(s.Title); ok {
+			pl.add(s, path)
+			continue
+		}
+		idx++
+		pl.plan.Main = append(pl.plan.Main, MainStepResult{StepResult: resultOf(s), Index: idx})
+		pl.collect(s.Steps)
+	}
+	return pl.finish()
+}
+
+type planner struct {
+	plan   StepPlan
+	seen   map[string]int  // leaf path → index in plan.Precondition
+	groups map[string]bool // paths seen as a group occurrence
+}
+
+func (pl *planner) collect(steps []TestStep) {
+	for i := range steps {
+		s := &steps[i]
+		if IsUserStep(s) {
 			if path, ok := PreconditionPath(s.Title); ok {
-				addPreconditionStep(s, path, plan, seen)
+				pl.add(s, path)
 				continue
 			}
 		}
-		collectPreconditionSteps(s.Steps, plan, seen)
+		pl.collect(s.Steps)
 	}
 }
 
-func addPreconditionStep(s *TestStep, path string, plan *StepPlan, seen map[string]int) {
-	if hasPreconditionStep(s.Steps) {
-		collectPreconditionSteps(s.Steps, plan, seen)
+func (pl *planner) add(s *TestStep, path string) {
+	if hasDescendantPath(s.Steps, path+".") {
+		pl.groups[path] = true
+		pl.collect(s.Steps)
+		if s.Error != nil && !hasFailedDescendantPath(s.Steps, path+".") {
+			pl.plan.Warnings = append(pl.plan.Warnings, fmt.Sprintf(
+				"step group %s failed outside its steps, so none of its steps is marked failed: %s",
+				path, firstLine(s.Error.Message)))
+		}
 		return
 	}
 	r := resultOf(s)
-	if at, dup := seen[path]; dup {
-		if prev := &plan.Precondition[at]; prev.Status != "failed" && r.Status == "failed" {
+	if at, dup := pl.seen[path]; dup {
+		if prev := &pl.plan.Precondition[at]; prev.Status != "failed" && r.Status == "failed" {
 			prev.Status, prev.Comment = r.Status, r.Comment
 		}
-		return
+	} else {
+		pl.seen[path] = len(pl.plan.Precondition)
+		pl.plan.Precondition = append(pl.plan.Precondition, PreconditionStepResult{StepResult: r, Path: path})
 	}
-	seen[path] = len(plan.Precondition)
-	plan.Precondition = append(plan.Precondition, PreconditionStepResult{StepResult: r, Path: path})
+	// Unrelated P-steps inside a leaf (P1 calling a P2 helper) are reported
+	// too.
+	pl.collect(s.Steps)
 }
 
-func hasPreconditionStep(steps []TestStep) bool {
+// hasFailedDescendantPath reports whether a user step below, with a path
+// starting with prefix, failed.
+func hasFailedDescendantPath(steps []TestStep, prefix string) bool {
 	for i := range steps {
-		if steps[i].Category == "test.step" {
-			if _, ok := PreconditionPath(steps[i].Title); ok {
+		s := &steps[i]
+		if IsUserStep(s) && s.Error != nil {
+			if p, ok := PreconditionPath(s.Title); ok && strings.HasPrefix(p, prefix) {
 				return true
 			}
 		}
-		if hasPreconditionStep(steps[i].Steps) {
+		if hasFailedDescendantPath(s.Steps, prefix) {
 			return true
 		}
 	}
 	return false
+}
+
+// finish drops the leaf entries of paths that were a group somewhere in the
+// test, so the outcome does not depend on which occurrence came first.
+func (pl *planner) finish() StepPlan {
+	if len(pl.groups) == 0 {
+		return pl.plan
+	}
+	kept := pl.plan.Precondition[:0]
+	for _, p := range pl.plan.Precondition {
+		if !pl.groups[p.Path] {
+			kept = append(kept, p)
+			continue
+		}
+		if p.Status == "failed" {
+			pl.plan.Warnings = append(pl.plan.Warnings, fmt.Sprintf(
+				"%s is a step group elsewhere in this test, so its failed step %q is not sent; its steps' own results are: %s",
+				p.Path, p.Title, firstLine(p.Comment)))
+		}
+	}
+	pl.plan.Precondition = kept
+	return pl.plan
+}
+
+// hasDescendantPath reports whether a user step below has a path starting
+// with prefix ("P1." for P1).
+func hasDescendantPath(steps []TestStep, prefix string) bool {
+	for i := range steps {
+		s := &steps[i]
+		if IsUserStep(s) {
+			if p, ok := PreconditionPath(s.Title); ok && strings.HasPrefix(p, prefix) {
+				return true
+			}
+		}
+		if hasDescendantPath(s.Steps, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// ansiRE matches the terminal colour codes Playwright writes into error
+// messages (ESC [ … m), which are noise in a warning line.
+var ansiRE = regexp.MustCompile("\x1b\\[[0-9;]*m")
+
+// FirstLine is the first line of an error message, without terminal colour
+// codes: the form a warning quotes it in.
+func FirstLine(s string) string { return firstLine(s) }
+
+func firstLine(s string) string {
+	s = ansiRE.ReplaceAllString(s, "")
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
 }
 
 func resultOf(s *TestStep) StepResult {

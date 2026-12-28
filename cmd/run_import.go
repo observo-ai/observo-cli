@@ -32,6 +32,7 @@ var (
 	riDryRun      bool
 	riExtractOnly bool
 	riStateFile   string
+	riNoPPaths    bool
 )
 
 var runImportCmd = &cobra.Command{
@@ -56,9 +57,11 @@ A test.step titled with a precondition path — 'P1', 'P1.2', 'P10.3.1',
 then a space, a colon or the end of the title — reports the shared step
 at that path in the run case's Preconditions instead, and takes no step
 number. P-steps are found at any depth (a group helper's steps inside
-its 'P1 …' step); a P-step with P-steps inside it is a group and only
-its steps are reported. A path the run case does not have is a warning,
-not a failure.
+its 'P1 …' step); a P-step with P-steps under its own path inside it
+is a group and only its steps are reported. A path the run case does
+not have is a warning, not a failure. --no-precondition-paths turns
+this off and numbers every top-level step, as v0.12.2 did: use it if
+your step titles start with P<number> for another reason.
 
 Coexistence: this is a POST-MORTEM importer — for live test-by-test
 status updates during the run use the @observo/playwright-reporter npm
@@ -96,6 +99,7 @@ func init() {
 	f.BoolVar(&riDryRun, "dry-run", false, "parse and print the plan; do not call the API")
 	f.BoolVar(&riExtractOnly, "extract-only", false, "skip case/step PATCHes and raw artifact uploads; only extract trace + errors into console.json / network.json / failure.json and upload those (for runs that already have a live writeback reporter handling status)")
 	f.StringVar(&riStateFile, "state-file", state.DefaultPath, "where to read project/run from when flags are unset")
+	f.BoolVar(&riNoPPaths, "no-precondition-paths", false, "do not read 'P1.2 …' step titles as shared-step paths: number every top-level step as v0.12.2 did, and send nothing by path (use this if your step titles start with P<number> for another reason)")
 }
 
 // importSummary is the JSON shape `--json` mode emits — picked up by CI
@@ -312,14 +316,20 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 			}
 		}
 
-		// Steps. PlanSteps keeps the pre-OB-1150 rule for the case's own
-		// steps: every top-level test.step is step 1, 2, 3 … (1-based),
-		// mirroring the live reporter (only category="test.step" maps;
-		// expect/hook/fixture/pw:api don't). OB-1150 takes out of that
-		// numbering the steps titled with a precondition path (P1.2 …):
-		// those report the run case's shared step occurrences by path.
-		// --extract-only skips both for the same reason as the case PATCH.
-		plan := playwright.PlanSteps(final.Steps)
+		// Steps. Every top-level user step is step 1, 2, 3 … (1-based);
+		// a user step is category "test.step" or, as Playwright's JSON
+		// reporter writes it, no category at all (playwright.IsUserStep).
+		// OB-1150 takes out of that numbering the steps titled with a
+		// precondition path (P1.2 …): those report the run case's shared
+		// step occurrences by path. --no-precondition-paths keeps every
+		// top-level step numbered, as v0.12.2 did. --extract-only skips
+		// all step PATCHes for the same reason as the case PATCH.
+		var plan playwright.StepPlan
+		if riNoPPaths {
+			plan = playwright.PlanStepsByNumber(final.Steps)
+		} else {
+			plan = playwright.PlanSteps(final.Steps)
+		}
 		if !riExtractOnly {
 			for _, step := range plan.Main {
 				if !riDryRun {
@@ -345,6 +355,9 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 			}
 			for _, step := range plan.Precondition {
 				importPreconditionStep(ctx, client, stderr, runID, code, step, redact, &summary, &pSteps)
+			}
+			for _, w := range plan.Warnings {
+				warnf(stderr, &summary, "%s: %s", code, redact.Apply(w))
 			}
 		}
 
@@ -621,7 +634,7 @@ func uploadExtractedJSON(
 }
 
 func summaryToMap(s importSummary) map[string]any {
-	return map[string]any{
+	m := map[string]any{
 		"run":             s.Run,
 		"project":         s.Project,
 		"results_json":    s.ResultsJSON,
@@ -638,6 +651,13 @@ func summaryToMap(s importSummary) map[string]any {
 		"precondition_steps_unsupported": s.PreconditionStepsUnsupported,
 		"warnings":                       warningsOrEmpty(s.Warnings),
 	}
+	if riNoPPaths {
+		// --no-precondition-paths is the v0.12.2 behaviour, report included.
+		for _, k := range []string{"precondition_steps_patched", "precondition_steps_unknown", "precondition_steps_unsupported", "warnings"} {
+			delete(m, k)
+		}
+	}
+	return m
 }
 
 // warningsOrEmpty keeps "warnings" a JSON array even when there are none, so
@@ -711,6 +731,14 @@ func importPreconditionStep(
 		warnf(stderr, summary, "%s: step %q: the run case has no precondition step %s; skipped", code, step.Title, step.Path)
 	case api.PreconditionStepErrGroupPath:
 		summary.PreconditionStepsUnknown++
+		if step.Status == "failed" {
+			// A group helper that failed before any of its steps ran has no
+			// P-step below it in results.json, so it looked like a leaf.
+			// Its steps may well be titled P1.1 …; they just never ran.
+			warnf(stderr, summary, "%s: step group %s failed before any of its steps ran, so none of them is marked failed: %s",
+				code, step.Path, redact.Apply(playwright.FirstLine(step.Comment)))
+			return
+		}
 		warnf(stderr, summary, "%s: step %q: %s is a step group, whose status comes from its steps; title its steps %s.1, %s.2 … to report them; skipped",
 			code, step.Title, step.Path, step.Path, step.Path)
 	case api.PreconditionStepErrUnsupported:

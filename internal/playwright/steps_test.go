@@ -1,7 +1,10 @@
 package playwright
 
 import (
+	"fmt"
+	"os"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -154,5 +157,171 @@ func TestPlanSteps_RepeatedPathIsSentOnceAndFailureWins(t *testing.T) {
 	}
 	if len(plan.Main) != 1 || plan.Main[0].Index != 1 {
 		t.Errorf("main: %+v", plan.Main)
+	}
+}
+
+// realSpecSteps loads the steps of one spec from the report Playwright 1.60.0's
+// own JSON reporter wrote (testdata/results-real-psteps.json, from
+// testdata/results-real-psteps.spec.js run with --reporter=json, local paths
+// rewritten to /work/e2e). Its steps carry no "category" key.
+func realSpecSteps(t *testing.T, title string) []TestStep {
+	t.Helper()
+	fh, err := os.Open("testdata/results-real-psteps.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fh.Close()
+	r, err := ParseResults(fh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var steps []TestStep
+	found := false
+	r.IterTests(func(_ []string, spec *Spec) {
+		if spec.Title == title {
+			found = true
+			steps = spec.Tests[0].FinalResult().Steps
+		}
+	})
+	if !found {
+		t.Fatalf("spec %q not in fixture", title)
+	}
+	return steps
+}
+
+func TestRealReport_StepsCarryNoCategory(t *testing.T) {
+	var walk func([]TestStep) int
+	walk = func(steps []TestStep) int {
+		n := 0
+		for _, s := range steps {
+			if s.Category != "" {
+				t.Errorf("step %q has category %q; the real reporter writes none", s.Title, s.Category)
+			}
+			n += 1 + walk(s.Steps)
+		}
+		return n
+	}
+	if n := walk(realSpecSteps(t, "OB-7 checkout")); n != 9 {
+		t.Errorf("want the 9 test.steps of OB-7 (hook step and expects dropped by the reporter), got %d", n)
+	}
+}
+
+func titlesAndIndexes(main []MainStepResult) []string {
+	var out []string
+	for _, m := range main {
+		out = append(out, fmt.Sprintf("%d %s %s", m.Index, m.Title, m.Status))
+	}
+	return out
+}
+
+func TestRealReport_MainStepsNumberedAndPathStepsFound(t *testing.T) {
+	plan := PlanSteps(realSpecSteps(t, "OB-7 checkout"))
+	wantMain := []string{"1 Open cart passed", "2 P2P transfer passed", "3 Checkout passed", "4 Pay failed"}
+	if got := titlesAndIndexes(plan.Main); !reflect.DeepEqual(got, wantMain) {
+		t.Errorf("main:\n got %v\nwant %v", got, wantMain)
+	}
+	var paths []string
+	for _, p := range plan.Precondition {
+		paths = append(paths, p.Path+" "+p.Status)
+	}
+	// P3.1 ran in beforeEach: the JSON reporter drops hook steps.
+	wantPaths := []string{"P1.1 passed", "P1.2 passed", "P2.1 passed"}
+	if !reflect.DeepEqual(paths, wantPaths) {
+		t.Errorf("P-steps:\n got %v\nwant %v", paths, wantPaths)
+	}
+	if len(plan.Warnings) != 0 {
+		t.Errorf("warnings: %v", plan.Warnings)
+	}
+}
+
+func TestRealReport_ByNumberNumbersEveryTopLevelStep(t *testing.T) {
+	plan := PlanStepsByNumber(realSpecSteps(t, "OB-7 checkout"))
+	want := []string{"1 P1 Login and token passed", "2 Open cart passed", "3 P2P transfer passed", "4 Checkout passed", "5 Pay failed"}
+	if got := titlesAndIndexes(plan.Main); !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v want %v", got, want)
+	}
+	if len(plan.Precondition) != 0 {
+		t.Errorf("by number sends nothing by path: %v", plan.Precondition)
+	}
+}
+
+func TestRealReport_GroupFailingInItsOwnBodyIsAWarning(t *testing.T) {
+	plan := PlanSteps(realSpecSteps(t, "OB-8 group fails in its own body"))
+	if len(plan.Precondition) != 1 || plan.Precondition[0].Path != "P1.1" || plan.Precondition[0].Status != "passed" {
+		t.Errorf("P-steps: %+v", plan.Precondition)
+	}
+	if len(plan.Warnings) != 1 || !strings.Contains(plan.Warnings[0], "step group P1 failed outside its steps") {
+		t.Fatalf("warnings: %q", plan.Warnings)
+	}
+	if strings.Contains(plan.Warnings[0], "\x1b") {
+		t.Errorf("warning keeps terminal colour codes: %q", plan.Warnings[0])
+	}
+}
+
+func TestRealReport_GroupFailingBeforeItsStepsLooksLikeALeaf(t *testing.T) {
+	plan := PlanSteps(realSpecSteps(t, "OB-9 group fails before its steps"))
+	if len(plan.Precondition) != 1 || plan.Precondition[0].Path != "P1" || plan.Precondition[0].Status != "failed" {
+		t.Errorf("P-steps: %+v", plan.Precondition)
+	}
+}
+
+func TestPlanSteps_GroupFailureCarriedByAStepIsNoWarning(t *testing.T) {
+	plan := PlanSteps([]TestStep{
+		failed(step("P1 Login", step("P1.1 Open"), failed(step("P1.2 Submit"), "boom")), "boom"),
+	})
+	if len(plan.Warnings) != 0 {
+		t.Errorf("the failure is on P1.2; warnings: %v", plan.Warnings)
+	}
+}
+
+// A P-step only becomes a group through a path under its own: P1 calling a
+// P2 helper is still the leaf P1, and P2 is sent too.
+func TestPlanSteps_UnrelatedInnerPathDoesNotMakeAGroup(t *testing.T) {
+	plan := PlanSteps([]TestStep{
+		failed(step("P1 Seed data", step("P2 Login")), "seed failed"),
+		step("P3 Outer", step("P3.1 Inner", step("P4 Other"))),
+	})
+	var got []string
+	for _, p := range plan.Precondition {
+		got = append(got, p.Path+" "+p.Status)
+	}
+	want := []string{"P1 failed", "P2 passed", "P3.1 passed", "P4 passed"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v want %v", got, want)
+	}
+}
+
+// A path that is a group in one occurrence is a group for the whole test,
+// whichever came first; a failed leaf occurrence of it becomes a warning.
+func TestPlanSteps_LeafAndGroupOccurrencesOfOnePathAgreeInEitherOrder(t *testing.T) {
+	leaf := failed(step("P1 Setup"), "setup failed")
+	group := step("P1 Login", step("P1.1 Open"))
+	for name, steps := range map[string][]TestStep{
+		"leaf first":  {leaf, group},
+		"group first": {group, leaf},
+	} {
+		plan := PlanSteps(steps)
+		if len(plan.Precondition) != 1 || plan.Precondition[0].Path != "P1.1" {
+			t.Errorf("%s: P-steps %+v, want only P1.1", name, plan.Precondition)
+		}
+		if len(plan.Warnings) != 1 || !strings.Contains(plan.Warnings[0], "P1 is a step group elsewhere") {
+			t.Errorf("%s: warnings %q", name, plan.Warnings)
+		}
+	}
+}
+
+// A category that is present is honoured: an expect titled like a path is
+// not a step, and a hook node is searched for P-steps.
+func TestPlanSteps_PresentCategoriesStillHonoured(t *testing.T) {
+	plan := PlanSteps([]TestStep{
+		{Title: "P5 looks like a path", Category: "expect"},
+		{Title: "Before Hooks", Category: "hook", Steps: []TestStep{{Title: "P4.1 Warm cache"}}},
+		{Title: "Do it"},
+	})
+	if got := titlesAndIndexes(plan.Main); !reflect.DeepEqual(got, []string{"1 Do it passed"}) {
+		t.Errorf("main: %v", got)
+	}
+	if len(plan.Precondition) != 1 || plan.Precondition[0].Path != "P4.1" {
+		t.Errorf("P-steps: %+v", plan.Precondition)
 	}
 }

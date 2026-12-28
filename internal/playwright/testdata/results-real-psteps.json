@@ -1,0 +1,356 @@
+{
+  "config": {
+    "configFile": "/work/e2e/pw.config.js",
+    "rootDir": "/work/e2e",
+    "forbidOnly": false,
+    "fullyParallel": false,
+    "globalSetup": null,
+    "globalTeardown": null,
+    "globalTimeout": 0,
+    "grep": {},
+    "grepInvert": null,
+    "maxFailures": 0,
+    "metadata": {
+      "actualWorkers": 1
+    },
+    "preserveOutput": "always",
+    "projects": [
+      {
+        "outputDir": "/work/e2e/test-results",
+        "repeatEach": 1,
+        "retries": 0,
+        "metadata": {
+          "actualWorkers": 1
+        },
+        "id": "",
+        "name": "",
+        "testDir": "/work/e2e",
+        "testIgnore": [],
+        "testMatch": [
+          "/.*\\.spec\\.js/"
+        ],
+        "timeout": 30000
+      }
+    ],
+    "quiet": false,
+    "reporter": [
+      [
+        "json"
+      ]
+    ],
+    "reportSlowTests": {
+      "max": 5,
+      "threshold": 300000
+    },
+    "shard": null,
+    "tags": [],
+    "updateSnapshots": "missing",
+    "updateSourceMethod": "patch",
+    "version": "1.60.0",
+    "workers": 1,
+    "webServer": null
+  },
+  "suites": [
+    {
+      "title": "p.spec.js",
+      "file": "p.spec.js",
+      "column": 0,
+      "line": 0,
+      "specs": [
+        {
+          "title": "OB-7 checkout",
+          "ok": false,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 30000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "",
+              "projectName": "",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "failed",
+                  "duration": 7,
+                  "error": {
+                    "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m2\u001b[39m\nReceived: \u001b[31m1\u001b[39m",
+                    "stack": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m2\u001b[39m\nReceived: \u001b[31m1\u001b[39m\n    at /work/e2e/p.spec.js:18:50\n    at /work/e2e/p.spec.js:18:3",
+                    "location": {
+                      "file": "/work/e2e/p.spec.js",
+                      "column": 50,
+                      "line": 18
+                    },
+                    "snippet": "  16 |     await test.step('P2.1 Accept terms', async () => {});\n  17 |   });\n> 18 |   await test.step('Pay', async () => { expect(1).toBe(2); });\n     |                                                  ^\n  19 | });\n  20 | test('OB-8 group fails in its own body', async () => {\n  21 |   await test.step('P1 Login and token', async () => {"
+                  },
+                  "errors": [
+                    {
+                      "location": {
+                        "file": "/work/e2e/p.spec.js",
+                        "column": 50,
+                        "line": 18
+                      },
+                      "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m2\u001b[39m\nReceived: \u001b[31m1\u001b[39m\n\n  16 |     await test.step('P2.1 Accept terms', async () => {});\n  17 |   });\n> 18 |   await test.step('Pay', async () => { expect(1).toBe(2); });\n     |                                                  ^\n  19 | });\n  20 | test('OB-8 group fails in its own body', async () => {\n  21 |   await test.step('P1 Login and token', async () => {\n    at /work/e2e/p.spec.js:18:50\n    at /work/e2e/p.spec.js:18:3"
+                    }
+                  ],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "steps": [
+                    {
+                      "title": "P1 Login and token",
+                      "duration": 0,
+                      "steps": [
+                        {
+                          "title": "P1.1 Open sign-in",
+                          "duration": 0
+                        },
+                        {
+                          "title": "P1.2 Refresh token",
+                          "duration": 0
+                        }
+                      ]
+                    },
+                    {
+                      "title": "Open cart",
+                      "duration": 2,
+                      "steps": [
+                        {
+                          "title": "nested plain",
+                          "duration": 0
+                        }
+                      ]
+                    },
+                    {
+                      "title": "P2P transfer",
+                      "duration": 0
+                    },
+                    {
+                      "title": "Checkout",
+                      "duration": 1,
+                      "steps": [
+                        {
+                          "title": "P2.1 Accept terms",
+                          "duration": 0
+                        }
+                      ]
+                    },
+                    {
+                      "title": "Pay",
+                      "duration": 3,
+                      "error": {
+                        "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m2\u001b[39m\nReceived: \u001b[31m1\u001b[39m",
+                        "stack": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m2\u001b[39m\nReceived: \u001b[31m1\u001b[39m\n    at /work/e2e/p.spec.js:18:50\n    at /work/e2e/p.spec.js:18:3",
+                        "location": {
+                          "file": "/work/e2e/p.spec.js",
+                          "column": 50,
+                          "line": 18
+                        },
+                        "snippet": "  16 |     await test.step('P2.1 Accept terms', async () => {});\n  17 |   });\n> 18 |   await test.step('Pay', async () => { expect(1).toBe(2); });\n     |                                                  ^\n  19 | });\n  20 | test('OB-8 group fails in its own body', async () => {\n  21 |   await test.step('P1 Login and token', async () => {"
+                      }
+                    }
+                  ],
+                  "startTime": "2026-12-28T10:06:02.622Z",
+                  "annotations": [],
+                  "attachments": [
+                    {
+                      "name": "error-context",
+                      "contentType": "text/markdown",
+                      "path": "/work/e2e/test-results/p-OB-7-checkout/error-context.md"
+                    }
+                  ],
+                  "errorLocation": {
+                    "file": "/work/e2e/p.spec.js",
+                    "column": 50,
+                    "line": 18
+                  }
+                }
+              ],
+              "status": "unexpected"
+            }
+          ],
+          "id": "0ec4c5816f10c51e96b5-ad2399fbaa3cc73bc041",
+          "file": "p.spec.js",
+          "line": 11,
+          "column": 1
+        },
+        {
+          "title": "OB-8 group fails in its own body",
+          "ok": false,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 30000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "",
+              "projectName": "",
+              "results": [
+                {
+                  "workerIndex": 1,
+                  "parallelIndex": 0,
+                  "status": "failed",
+                  "duration": 5,
+                  "error": {
+                    "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"/\u001b[7mhome\u001b[27m\"\u001b[39m\nReceived: \u001b[31m\"/\u001b[7mlogin\u001b[27m\"\u001b[39m",
+                    "stack": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"/\u001b[7mhome\u001b[27m\"\u001b[39m\nReceived: \u001b[31m\"/\u001b[7mlogin\u001b[27m\"\u001b[39m\n    at /work/e2e/p.spec.js:23:22\n    at /work/e2e/p.spec.js:21:3",
+                    "location": {
+                      "file": "/work/e2e/p.spec.js",
+                      "column": 22,
+                      "line": 23
+                    },
+                    "snippet": "  21 |   await test.step('P1 Login and token', async () => {\n  22 |     await test.step('P1.1 Open sign-in', async () => {});\n> 23 |     expect('/login').toBe('/home');\n     |                      ^\n  24 |   });\n  25 | });\n  26 | test('OB-9 group fails before its steps', async () => {"
+                  },
+                  "errors": [
+                    {
+                      "location": {
+                        "file": "/work/e2e/p.spec.js",
+                        "column": 22,
+                        "line": 23
+                      },
+                      "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"/\u001b[7mhome\u001b[27m\"\u001b[39m\nReceived: \u001b[31m\"/\u001b[7mlogin\u001b[27m\"\u001b[39m\n\n  21 |   await test.step('P1 Login and token', async () => {\n  22 |     await test.step('P1.1 Open sign-in', async () => {});\n> 23 |     expect('/login').toBe('/home');\n     |                      ^\n  24 |   });\n  25 | });\n  26 | test('OB-9 group fails before its steps', async () => {\n    at /work/e2e/p.spec.js:23:22\n    at /work/e2e/p.spec.js:21:3"
+                    }
+                  ],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "steps": [
+                    {
+                      "title": "P1 Login and token",
+                      "duration": 4,
+                      "error": {
+                        "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"/\u001b[7mhome\u001b[27m\"\u001b[39m\nReceived: \u001b[31m\"/\u001b[7mlogin\u001b[27m\"\u001b[39m",
+                        "stack": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"/\u001b[7mhome\u001b[27m\"\u001b[39m\nReceived: \u001b[31m\"/\u001b[7mlogin\u001b[27m\"\u001b[39m\n    at /work/e2e/p.spec.js:23:22\n    at /work/e2e/p.spec.js:21:3",
+                        "location": {
+                          "file": "/work/e2e/p.spec.js",
+                          "column": 22,
+                          "line": 23
+                        },
+                        "snippet": "  21 |   await test.step('P1 Login and token', async () => {\n  22 |     await test.step('P1.1 Open sign-in', async () => {});\n> 23 |     expect('/login').toBe('/home');\n     |                      ^\n  24 |   });\n  25 | });\n  26 | test('OB-9 group fails before its steps', async () => {"
+                      },
+                      "steps": [
+                        {
+                          "title": "P1.1 Open sign-in",
+                          "duration": 0
+                        }
+                      ]
+                    }
+                  ],
+                  "startTime": "2026-12-28T10:06:04.738Z",
+                  "annotations": [],
+                  "attachments": [
+                    {
+                      "name": "error-context",
+                      "contentType": "text/markdown",
+                      "path": "/work/e2e/test-results/p-OB-8-group-fails-in-its-own-body/error-context.md"
+                    }
+                  ],
+                  "errorLocation": {
+                    "file": "/work/e2e/p.spec.js",
+                    "column": 22,
+                    "line": 23
+                  }
+                }
+              ],
+              "status": "unexpected"
+            }
+          ],
+          "id": "0ec4c5816f10c51e96b5-402bb795313c01a9e2d1",
+          "file": "p.spec.js",
+          "line": 20,
+          "column": 1
+        },
+        {
+          "title": "OB-9 group fails before its steps",
+          "ok": false,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 30000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "",
+              "projectName": "",
+              "results": [
+                {
+                  "workerIndex": 2,
+                  "parallelIndex": 0,
+                  "status": "failed",
+                  "duration": 2,
+                  "error": {
+                    "message": "Error: page.goto: net::ERR_CONNECTION_REFUSED",
+                    "stack": "Error: page.goto: net::ERR_CONNECTION_REFUSED\n    at /work/e2e/p.spec.js:28:11\n    at /work/e2e/p.spec.js:27:3",
+                    "location": {
+                      "file": "/work/e2e/p.spec.js",
+                      "column": 11,
+                      "line": 28
+                    },
+                    "snippet": "  26 | test('OB-9 group fails before its steps', async () => {\n  27 |   await test.step('P1 Login and token', async () => {\n> 28 |     throw new Error('page.goto: net::ERR_CONNECTION_REFUSED');\n     |           ^\n  29 |   });\n  30 | });\n  31 |"
+                  },
+                  "errors": [
+                    {
+                      "location": {
+                        "file": "/work/e2e/p.spec.js",
+                        "column": 11,
+                        "line": 28
+                      },
+                      "message": "Error: page.goto: net::ERR_CONNECTION_REFUSED\n\n  26 | test('OB-9 group fails before its steps', async () => {\n  27 |   await test.step('P1 Login and token', async () => {\n> 28 |     throw new Error('page.goto: net::ERR_CONNECTION_REFUSED');\n     |           ^\n  29 |   });\n  30 | });\n  31 |\n    at /work/e2e/p.spec.js:28:11\n    at /work/e2e/p.spec.js:27:3"
+                    }
+                  ],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "steps": [
+                    {
+                      "title": "P1 Login and token",
+                      "duration": 0,
+                      "error": {
+                        "message": "Error: page.goto: net::ERR_CONNECTION_REFUSED",
+                        "stack": "Error: page.goto: net::ERR_CONNECTION_REFUSED\n    at /work/e2e/p.spec.js:28:11\n    at /work/e2e/p.spec.js:27:3",
+                        "location": {
+                          "file": "/work/e2e/p.spec.js",
+                          "column": 11,
+                          "line": 28
+                        },
+                        "snippet": "  26 | test('OB-9 group fails before its steps', async () => {\n  27 |   await test.step('P1 Login and token', async () => {\n> 28 |     throw new Error('page.goto: net::ERR_CONNECTION_REFUSED');\n     |           ^\n  29 |   });\n  30 | });\n  31 |"
+                      }
+                    }
+                  ],
+                  "startTime": "2026-12-28T10:06:07.057Z",
+                  "annotations": [],
+                  "attachments": [
+                    {
+                      "name": "error-context",
+                      "contentType": "text/markdown",
+                      "path": "/work/e2e/test-results/p-OB-9-group-fails-before-its-steps/error-context.md"
+                    }
+                  ],
+                  "errorLocation": {
+                    "file": "/work/e2e/p.spec.js",
+                    "column": 11,
+                    "line": 28
+                  }
+                }
+              ],
+              "status": "unexpected"
+            }
+          ],
+          "id": "0ec4c5816f10c51e96b5-5c84979284a4b42caaa4",
+          "file": "p.spec.js",
+          "line": 26,
+          "column": 1
+        }
+      ]
+    }
+  ],
+  "errors": [],
+  "stats": {
+    "startTime": "2026-12-28T10:06:00.242Z",
+    "duration": 6854.07,
+    "expected": 0,
+    "skipped": 0,
+    "unexpected": 3,
+    "flaky": 0
+  }
+}
