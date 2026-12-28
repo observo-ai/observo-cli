@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -392,4 +393,72 @@ func TestRunImport_E2E_RealReporterOutput(t *testing.T) {
 	if strings.Contains(all, "\x1b") || strings.Contains(stderr, "warning: OB-9") == false {
 		t.Errorf("warnings must be plain text and printed; stderr: %s", stderr)
 	}
+}
+
+// The real fixture's error messages carry Playwright's terminal colour codes.
+// Neither a step comment nor failure.json may send them: the dashboard renders
+// both verbatim.
+func TestRunImport_E2E_NoTerminalColourCodesReachTheServer(t *testing.T) {
+	if !strings.Contains(readRealFixture(t), `\u001b[`) {
+		t.Fatal("fixture no longer carries colour codes; this test would prove nothing")
+	}
+	var raw []string
+	var mu sync.Mutex
+	srv := rawServer(t, &raw, &mu)
+	defer srv.Close()
+	runImportAgainst(t, srv.URL, readRealFixture(t))
+
+	sawComment, sawFailure := false, false
+	for _, line := range raw {
+		body := line[strings.Index(line, "{"):]
+		var m map[string]any
+		if err := json.Unmarshal([]byte(body), &m); err != nil {
+			continue
+		}
+		text := body
+		if c, ok := m["content"].(string); ok {
+			dec, err := base64.StdEncoding.DecodeString(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text = string(dec)
+			sawFailure = true
+		}
+		if strings.HasSuffix(strings.Fields(line)[1], "/steps/4") {
+			sawComment = true
+			if !strings.Contains(m["comment"].(string), "Expected: 2") {
+				t.Errorf("step 4 comment lost its text: %q", m["comment"])
+			}
+		}
+		if strings.Contains(text, "\x1b") || strings.Contains(text, `\u001b`) {
+			t.Errorf("colour codes sent: %s", line[:min(len(line), 200)])
+		}
+	}
+	if !sawComment || !sawFailure {
+		t.Errorf("expected a step comment and a failure.json upload; saw comment=%v failure=%v", sawComment, sawFailure)
+	}
+}
+
+// Codes are stripped BEFORE redaction, so a code inside a secret cannot hide
+// it from the redactor.
+func TestRunImport_E2E_ColourCodeCannotSplitASecretPastTheRedactor(t *testing.T) {
+	results := strings.Replace(noPStepResultsJSON,
+		`{"title": "Check balance", "category": "test.step"}`,
+		`{"title": "Check balance", "category": "test.step", "error": {"message": "pass\u001b[1mword=hunter2"}}`, 1)
+	if results == noPStepResultsJSON {
+		t.Fatal("fixture edit did not apply")
+	}
+	ms := &mockServer{}
+	srv := httptest.NewServer(ms.handler(t, nil))
+	defer srv.Close()
+	runImportAgainst(t, srv.URL, results)
+	for _, c := range ms.Calls() {
+		if strings.HasSuffix(c.Path, "/steps/3") {
+			if got := c.Body["comment"]; got != "<redacted by observo>" {
+				t.Errorf("comment = %q, want it redacted", got)
+			}
+			return
+		}
+	}
+	t.Error("no PATCH for step 3")
 }

@@ -248,15 +248,24 @@ func hasDescendantPath(steps []TestStep, prefix string) bool {
 }
 
 // ansiRE matches the terminal colour codes Playwright writes into error
-// messages (ESC [ … m), which are noise in a warning line.
+// messages (ESC [ … m). Nothing the import sends is shown in a terminal: the
+// dashboard renders step comments and failure.json verbatim, so a code there
+// is escape garbage.
 var ansiRE = regexp.MustCompile("\x1b\\[[0-9;]*m")
+
+// StripANSI removes terminal colour codes from text the import sends. Call it
+// BEFORE the redactor: a code inside a secret ("tok\x1b[2men=…") would
+// otherwise hide it from the redactor's pattern.
+func StripANSI(s string) string {
+	return ansiRE.ReplaceAllString(s, "")
+}
 
 // FirstLine is the first line of an error message, without terminal colour
 // codes: the form a warning quotes it in.
 func FirstLine(s string) string { return firstLine(s) }
 
 func firstLine(s string) string {
-	s = ansiRE.ReplaceAllString(s, "")
+	s = StripANSI(s)
 	if i := strings.IndexByte(s, '\n'); i >= 0 {
 		return s[:i]
 	}

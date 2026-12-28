@@ -338,7 +338,7 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 						ShortCode: code,
 						StepIndex: step.Index,
 						Status:    step.Status,
-						Comment:   redact.Apply(step.Comment),
+						Comment:   redact.Apply(playwright.StripANSI(step.Comment)),
 					}); err != nil {
 						fmt.Fprintf(stderr, "%s step %d: PATCH: %v\n", code, step.Index, err)
 						continue
@@ -719,7 +719,7 @@ func importPreconditionStep(
 		ShortCode: code,
 		Path:      step.Path,
 		Status:    step.Status,
-		Comment:   redact.Apply(step.Comment),
+		Comment:   redact.Apply(playwright.StripANSI(step.Comment)),
 	})
 	if err == nil {
 		summary.PreconditionStepsPatched++

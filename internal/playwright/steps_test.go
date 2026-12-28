@@ -325,3 +325,10 @@ func TestPlanSteps_PresentCategoriesStillHonoured(t *testing.T) {
 		t.Errorf("P-steps: %+v", plan.Precondition)
 	}
 }
+
+func TestStripANSI(t *testing.T) {
+	in := "Error: \x1b[2mexpect(\x1b[22m\x1b[31mreceived\x1b[39m) \x1b[1;31mx\x1b[0m"
+	if got, want := StripANSI(in), "Error: expect(received) x"; got != want {
+		t.Errorf("got %q want %q", got, want)
+	}
+}

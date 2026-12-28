@@ -90,6 +90,11 @@ func ExtractFailure(err PWError, sourceRoot string) Failure {
 	if f.Message == "" {
 		f.Message = err.Value
 	}
+	// OB-1150: the failure viewer renders message and stack verbatim, so
+	// Playwright's terminal colour codes are taken out here, before the
+	// caller redacts.
+	f.Message = StripANSI(f.Message)
+	f.Stack = StripANSI(f.Stack)
 	return f
 }
 
