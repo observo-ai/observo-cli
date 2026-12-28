@@ -180,6 +180,18 @@ func TestRunImport_E2E_PStepTitleCheck_Golden(t *testing.T) {
 			warning: []string{"P2", "is a step in the run case, but has P-steps under it in the test"},
 		},
 		{
+			// The case's step P2.1 was wrapped into a group of the same
+			// name; the test still runs it as a step.
+			name:   "step wrapped into a group",
+			titles: ptMatching,
+			snap: append(cloneSnap(ptSnapshot[:6]),
+				map[string]any{"path": "P2.1", "kind": "group", "name": "Add item"},
+				map[string]any{"path": "P2.1.1", "kind": "step", "action": "Click add"}),
+			sent:    []string{"P1.1 passed", "P1.2 failed", "P1.3.1 passed"},
+			skipped: 1,
+			warning: []string{"'P2.1 Add item'", "P2.1 is a step group in the run case ('Add item')", "1 of step group P2's 1 P-step result(s) differ"},
+		},
+		{
 			// A group the run case does not have at all is left to the
 			// server (it answers "not found", as before OB-1159).
 			name:   "group not in the snapshot is not checked",
@@ -327,7 +339,7 @@ func TestRunImport_E2E_PStepTitleCheck_UnreadableSnapshotSendsNoPSteps(t *testin
 		t.Errorf("precondition_steps_title_skipped = %v, want 4", summary["precondition_steps_title_skipped"])
 	}
 	ws := warningsOf(summary)
-	if len(ws) != 1 || !strings.Contains(ws[0], "could not read") || !strings.Contains(ws[0], "example_row_number") {
+	if len(ws) != 1 || !strings.Contains(ws[0], "could not read") || !strings.Contains(ws[0], "example_row_number") || !strings.Contains(ws[0], "--no-precondition-title-check") {
 		t.Errorf("warnings = %q", ws)
 	}
 }
@@ -494,7 +506,7 @@ func TestRunImport_E2E_PStepTitleCheck_UnresolvableRunKeyNamesTheCause(t *testin
 		}
 	}
 	ws := warningsOf(summary)
-	if len(ws) != 1 || !strings.Contains(ws[0], "--run RUN-42 is a run key") || !strings.Contains(ws[0], `run_key "RUN-42"`) {
+	if len(ws) != 1 || !strings.Contains(ws[0], "--run RUN-42 is a run key") || !strings.Contains(ws[0], `run_key "RUN-42"`) || !strings.Contains(ws[0], "--no-precondition-title-check") {
 		t.Errorf("warnings = %q", ws)
 	}
 	if summary["precondition_steps_title_skipped"] != float64(4) {
@@ -540,7 +552,7 @@ func TestRunImport_E2E_PStepTitleCheck_PatchRunUUIDCrossChecksTheResolvedKey(t *
 		t.Errorf("reads:\n got %v\nwant %v", got, want)
 	}
 	ws := warningsOf(summary)
-	if len(ws) != 1 || !strings.Contains(ws[0], "resolved to run "+other) || !strings.Contains(ws[0], "wrote to run "+ptRunUUID) {
+	if len(ws) != 1 || !strings.Contains(ws[0], "resolved to run "+other) || !strings.Contains(ws[0], "answered run "+ptRunUUID) {
 		t.Errorf("warnings = %q", ws)
 	}
 }
@@ -603,5 +615,163 @@ func TestRunImport_E2E_PStepTitleCheck_ServerTextCarriesNoTerminalControls(t *te
 				t.Errorf("control %q reached the output: %q", ctl, out)
 			}
 		}
+	}
+}
+
+// specsOf is n specs of the given codes, each running the P2 helper.
+func specsOf(codes ...string) string {
+	var specs []string
+	for _, c := range codes {
+		specs = append(specs, `{"title": "`+c+` t", "ok": true, "tests": [{"results": [{"status": "passed", "steps": [{"title": "P2 Seed basket", "steps": [{"title": "P2.1 Add item"}]}]}]}]}`)
+	}
+	return `{"config": {"rootDir": ""}, "suites": [{"title": "s", "specs": [` + strings.Join(specs, ",") + `]}]}`
+}
+
+// Review round 2 #4: a failure to list the runs that is not "no such key" is
+// not kept for the import: the next case tries again (at most three tries in
+// all). "No such key" is kept, and asked once.
+func TestRunImport_E2E_PStepTitleCheck_TransientRunLookupFailureIsRetried(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failFirst int // list calls answered with a refusal before a good answer
+		found     bool
+		lists     int
+		sent      int
+	}{
+		{name: "one failure, then found", failFirst: 1, found: true, lists: 2, sent: 3},
+		{name: "always failing: three tries", failFirst: 99, found: true, lists: 3, sent: 0},
+		{name: "not found is kept", failFirst: 0, found: false, lists: 1, sent: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := &mockServer{}
+			lists := 0
+			srv := httptest.NewServer(ms.handler(t, func(c mockCall) (int, any) {
+				switch {
+				case c.Method == "PATCH" && strings.Count(c.Path, "/") == 5:
+					return http.StatusConflict, grpcErr(10, "try again")
+				case c.Method == "GET" && c.Path == "/api/projects/proj-uuid/runs":
+					lists++
+					if lists <= tc.failFirst {
+						return http.StatusForbidden, grpcErr(7, "not now")
+					}
+					if !tc.found {
+						return http.StatusOK, map[string]any{"runs": []any{}}
+					}
+					return http.StatusOK, map[string]any{"runs": []map[string]any{{"id": ptRunUUID, "run_key": "RUN-42"}}}
+				case c.Method == "GET":
+					return http.StatusOK, map[string]any{"precondition_steps": ptSnapshot}
+				}
+				return http.StatusOK, map[string]any{}
+			}))
+			defer srv.Close()
+			summary, _ := runImportAgainst(t, srv.URL, specsOf("OB-7", "OB-8", "OB-9", "OB-10"))
+			if lists != tc.lists {
+				t.Errorf("run list calls = %d, want %d", lists, tc.lists)
+			}
+			if summary["precondition_steps_patched"] != float64(tc.sent) {
+				t.Errorf("precondition_steps_patched = %v, want %d", summary["precondition_steps_patched"], tc.sent)
+			}
+		})
+	}
+}
+
+// Review round 2 #2: the cross-check also runs when the PATCH's run comes
+// first and the key is resolved later.
+func TestRunImport_E2E_PStepTitleCheck_CrossCheckEitherOrder(t *testing.T) {
+	const other = "11111111-2222-4333-8444-555555555555"
+	ms := &mockServer{}
+	srv := httptest.NewServer(ms.handler(t, func(c mockCall) (int, any) {
+		switch {
+		case c.Method == "PATCH" && c.Path == "/api/runs/RUN-42/cases/OB-8":
+			return http.StatusConflict, grpcErr(10, "try again")
+		case c.Method == "PATCH" && c.Path == "/api/runs/RUN-42/cases/OB-7":
+			return http.StatusOK, map[string]any{"run_case": map[string]any{"id": "rc-1", "run_id": ptRunUUID}}
+		case c.Method == "GET" && c.Path == "/api/projects/proj-uuid/runs":
+			return http.StatusOK, map[string]any{"runs": []map[string]any{{"id": other, "run_key": "RUN-42"}}}
+		case c.Method == "GET":
+			return http.StatusOK, map[string]any{"precondition_steps": ptSnapshot}
+		}
+		return http.StatusOK, map[string]any{}
+	}))
+	defer srv.Close()
+	summary, _ := runImportAgainst(t, srv.URL, specsOf("OB-7", "OB-8", "OB-8"))
+	ws := warningsOf(summary)
+	if len(ws) != 1 || !strings.Contains(ws[0], "resolved to run "+other) || !strings.Contains(ws[0], "answered run "+ptRunUUID) {
+		t.Errorf("warnings = %q, want the cross-check once", ws)
+	}
+}
+
+// Review round 2 #3: no run lookup when nothing will be read: a server that
+// takes no P-steps.
+func TestRunImport_E2E_PStepTitleCheck_NoRunLookupForAServerWithoutPSteps(t *testing.T) {
+	ms := &mockServer{}
+	srv := httptest.NewServer(ms.handler(t, func(c mockCall) (int, any) {
+		switch {
+		case c.Method == "PATCH" && c.Path == "/api/runs/RUN-42/cases/OB-7":
+			return http.StatusOK, map[string]any{"run_case": map[string]any{"id": "rc-1", "run_id": ptRunUUID}}
+		case c.Method == "PATCH" && strings.Count(c.Path, "/") == 5:
+			return http.StatusConflict, grpcErr(10, "try again")
+		case c.Method == "PATCH" && strings.Contains(c.Path, "/steps/P"):
+			return http.StatusBadRequest, grpcErr(3, "invalid step_id: must be UUID or positive step_number")
+		}
+		return http.StatusOK, map[string]any{}
+	}))
+	defer srv.Close()
+	runImportAgainst(t, srv.URL, specsOf("OB-7", "OB-8"))
+	for _, c := range ms.Calls() {
+		if c.Path == "/api/projects/proj-uuid/runs" {
+			t.Errorf("the run was looked up for a server that takes no P-steps")
+		}
+	}
+}
+
+// Review round 2 #1: a --redact pattern anchored to a line still matches a
+// second line of a quoted text, the test's title and the run case's text
+// alike. It has to be (?m): Redactor.Apply matches the whole text first and
+// splits it into lines only on a match, so a pattern anchored without (?m)
+// never reached a second line, before OB-1159 or after. With (?m) it does,
+// as long as the line breaks are still there when the redactor runs.
+func TestRunImport_E2E_PStepTitleCheck_AnchoredRedactSeesTheLines(t *testing.T) {
+	ms := &mockServer{}
+	snap := cloneSnap(ptSnapshot)
+	snap[1]["action"] = "Open sign-in with\nsk-live123"
+	srv := ptServer(t, ms, snap)
+	defer srv.Close()
+
+	resetRunImportFlags()
+	resetRootFlags()
+	dir := t.TempDir()
+	resultsPath := filepath.Join(dir, "results.json")
+	titles := append([]string(nil), ptMatching...)
+	titles[1] = "P1.1 Open with\nsk-live456"
+	if err := os.WriteFile(resultsPath, []byte(ptResults(titles...)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	rootCmd.SetOut(&stdout)
+	rootCmd.SetErr(&stderr)
+	rootCmd.SetArgs([]string{
+		"--api-key", "k", "--base-url", srv.URL, "--json",
+		"run", "import", "--run", "RUN-42", "--project", "proj-uuid",
+		"--results-json", resultsPath, "--redact", `(?m)^sk-[a-z0-9]+$`, dir,
+	})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("import: %v\n%s", err, stderr.String())
+	}
+	var summary map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &summary); err != nil {
+		t.Fatal(err)
+	}
+	ws := warningsOf(summary)
+	if len(ws) != 1 {
+		t.Fatalf("warnings = %q", ws)
+	}
+	for _, secret := range []string{"sk-live123", "sk-live456"} {
+		if strings.Contains(ws[0], secret) || strings.Contains(stderr.String(), secret) {
+			t.Errorf("secret %q leaked: %q", secret, ws[0])
+		}
+	}
+	if strings.ContainsAny(ws[0], "\n\r") {
+		t.Errorf("a line break reached the warning: %q", ws[0])
 	}
 }

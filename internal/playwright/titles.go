@@ -100,6 +100,8 @@ type PreconditionOccurrence struct {
 	// HasSteps: a P-step under its own path sits inside it, so it is a
 	// group wrapper (P1 around P1.2).
 	HasSteps bool
+	// Failed: the step has an error.
+	Failed bool
 }
 
 // SnapshotRow is one row of a run case's Preconditions snapshot
@@ -112,18 +114,23 @@ type SnapshotRow struct {
 	Expected string // kind step
 }
 
+// expectedRaw is the row's text ExpectedText normalises.
+func (r SnapshotRow) expectedRaw() string {
+	if r.Kind == "group" {
+		return r.Name
+	}
+	if r.Action == "" {
+		return r.Expected
+	}
+	return r.Action
+}
+
 // ExpectedText is the text a P-step titled for this row carries: the name of
 // a group, the action of a step, or its expected result when the action is
 // empty. The toolkit falls back on an empty action, not on one that is only
 // whitespace, and so does this.
 func (r SnapshotRow) ExpectedText() string {
-	if r.Kind == "group" {
-		return NormalizeStepText(r.Name)
-	}
-	if r.Action == "" {
-		return NormalizeStepText(r.Expected)
-	}
-	return NormalizeStepText(r.Action)
+	return NormalizeStepText(r.expectedRaw())
 }
 
 // PreconditionGroupOf is the top-level group a path belongs to: "P1" for P1,
@@ -141,11 +148,18 @@ type TitleMismatch struct {
 	Path  string
 	Title string // the test step's title, as it was
 	Want  string // the snapshot row's expected text; "" when Missing
+	// WantRaw is that text as the snapshot has it, before normalising: what
+	// a warning quotes, so the redactor sees its lines as they are.
+	WantRaw string
 	// Missing: the group is in the snapshot, but has no row at this path.
 	Missing bool
 	// NotAGroup: the test has P-steps under this one, while the snapshot
 	// row at its path is a step.
 	NotAGroup bool
+	// NotAStep: the mirror of NotAGroup: the test has a step here, with no
+	// P-step under it, while the snapshot row at its path is a group (a step
+	// wrapped into a group of the same name).
+	NotAStep bool
 }
 
 // GroupMismatch is one top-level group whose P-step results must not be sent.
@@ -222,9 +236,17 @@ func mismatchOf(o PreconditionOccurrence, byPath map[string]SnapshotRow) (TitleM
 		m.Missing = true
 		return m, true
 	}
-	m.Want = row.ExpectedText()
+	m.Want, m.WantRaw = row.ExpectedText(), row.expectedRaw()
 	if o.HasSteps && row.Kind != "group" {
 		m.NotAGroup = true
+		return m, true
+	}
+	// A FAILED step at a group row is not a mismatch: it is how a group
+	// helper that failed before any of its steps ran looks in results.json
+	// (OB-1150), and the server's refusal of the group path names it. It
+	// sends nothing wrong either way: the server refuses a write to a group.
+	if !o.HasSteps && !o.Failed && row.Kind == "group" {
+		m.NotAStep = true
 		return m, true
 	}
 	return m, PreconditionTitleText(o.Title) != m.Want

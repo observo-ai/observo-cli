@@ -437,7 +437,9 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 			}
 			precondition := plan.Precondition
 			if len(precondition) > 0 && !riNoPTitles {
-				precondition = checkPreconditionTitles(ctx, client, stderr, runUUID.forCase(ctx, client, stderr, &summary, redact, projectID, runID, caseRunID), code, plan, redact, &summary, &pSteps)
+				precondition = checkPreconditionTitles(ctx, client, stderr, func() runRef {
+					return runUUID.forCase(ctx, client, stderr, &summary, redact, projectID, runID, caseRunID)
+				}, code, plan, redact, &summary, &pSteps)
 			}
 			for _, step := range precondition {
 				if importPreconditionStep(ctx, client, stderr, runID, code, step, redact, &summary, &pSteps) &&
@@ -908,7 +910,7 @@ func checkPreconditionTitles(
 	ctx context.Context,
 	client *api.Client,
 	stderr io.Writer,
-	run runRef,
+	runOf func() runRef, // called only once a snapshot is to be read
 	code string,
 	plan playwright.StepPlan,
 	redact *playwright.Redactor,
@@ -932,10 +934,11 @@ func checkPreconditionTitles(
 		// Nothing is sent by path to this server; the import counts them.
 		return plan.Precondition
 	}
+	run := runOf()
 	if run.err != nil {
 		summary.PreconditionStepsTitleSkipped += len(plan.Precondition)
 		warnf(stderr, summary, redact, code,
-			"--run %s is a run key, and the run UUID needed to read the run case's precondition steps (to check the P-step titles) is unknown: %s; so none of its %d P-step result(s) is sent",
+			"--run %s is a run key, and the run UUID needed to read the run case's precondition steps (to check the P-step titles) is unknown: %s; so none of its %d P-step result(s) is sent. Pass --no-precondition-title-check to send them by path without the check",
 			summary.Run, playwright.FirstLine(run.err.Error()), len(plan.Precondition))
 		return nil
 	}
@@ -943,7 +946,7 @@ func checkPreconditionTitles(
 	if err != nil {
 		summary.PreconditionStepsTitleSkipped += len(plan.Precondition)
 		warnf(stderr, summary, redact, code,
-			"could not read the run case's precondition steps to check the P-step titles, so none of its %d P-step result(s) is sent: %s",
+			"could not read the run case's precondition steps to check the P-step titles, so none of its %d P-step result(s) is sent: %s. Pass --no-precondition-title-check to send them by path without the check",
 			len(plan.Precondition), playwright.FirstLine(err.Error()))
 		return nil
 	}
@@ -978,10 +981,12 @@ func checkPreconditionTitles(
 		switch {
 		case f.Missing:
 			what, args = "step '%s': step group %s has no precondition step at %s in the run case", []any{playwright.StripANSI(f.Title), m.Group, f.Path}
+		case f.NotAStep:
+			what, args = "step '%s': %s is a step group in the run case ('%s'), but a step with no P-steps under it in the test", []any{playwright.StripANSI(f.Title), f.Path, f.WantRaw}
 		case f.NotAGroup:
-			what, args = "step '%s': %s is a step in the run case, but has P-steps under it in the test (the run case's step: '%s')", []any{playwright.StripANSI(f.Title), f.Path, f.Want}
+			what, args = "step '%s': %s is a step in the run case, but has P-steps under it in the test (the run case's step: '%s')", []any{playwright.StripANSI(f.Title), f.Path, f.WantRaw}
 		default:
-			what, args = "step %s: the test's title '%s' does not match the run case's '%s'", []any{f.Path, playwright.StripANSI(f.Title), f.Want}
+			what, args = "step %s: the test's title '%s' does not match the run case's '%s'", []any{f.Path, playwright.StripANSI(f.Title), f.WantRaw}
 		}
 		// Counted as the withheld results are: distinct step paths that
 		// would have been sent, so the two numbers cannot contradict.
@@ -1014,33 +1019,58 @@ type runRef struct {
 // only when a case needs it: GetTestRunCase takes a run UUID only, and a case
 // whose status PATCH failed (or whose answer carried no run_id) has no UUID
 // of its own. The UUID the case PATCH answered is the run its writes landed
-// in, so it wins; when --run was resolved too and names another run, that is
-// said once.
+// in, so it wins for that case. When a resolved key and a PATCH's answer name
+// different runs, that is said once, whichever came first.
+//
+// A resolution is kept for the import when it succeeded or the key is not
+// among the project's runs. Any other failure (a timeout, a 5xx) is not: the
+// next case that needs it tries again, up to maxRunResolveTries in all.
 type runUUIDState struct {
-	resolved bool
-	id       string
-	err      error
+	resolved bool   // id or err is final
+	id       string // the resolved UUID
+	err      error  // final: api.ErrRunNotFound
+	tries    int
+	lastErr  error  // the last transient failure
+	patchID  string // the first run UUID a case PATCH answered
 	warned   bool
 }
 
+const maxRunResolveTries = 3
+
 func (st *runUUIDState) forCase(ctx context.Context, client *api.Client, stderr io.Writer, summary *importSummary, redact *playwright.Redactor, projectID, runID, caseRunID string) runRef {
-	if client == nil { // --dry-run reads nothing
-		return runRef{}
-	}
 	if caseRunID != "" {
-		if st.resolved && st.err == nil && !strings.EqualFold(st.id, caseRunID) && !st.warned {
-			st.warned = true
-			warnf(stderr, summary, redact, "",
-				"--run %s resolved to run %s, but the server wrote to run %s; the P-step titles are checked against run %s",
-				runID, st.id, caseRunID, caseRunID)
+		if st.patchID == "" {
+			st.patchID = caseRunID
 		}
+		st.crossCheck(stderr, summary, redact, runID)
 		return runRef{id: caseRunID}
 	}
 	if !st.resolved {
-		st.resolved = true
-		st.id, st.err = client.ResolveRunID(ctx, projectID, runID)
+		if st.tries >= maxRunResolveTries {
+			return runRef{err: st.lastErr}
+		}
+		st.tries++
+		id, err := client.ResolveRunID(ctx, projectID, runID)
+		if err != nil && !errors.Is(err, api.ErrRunNotFound) {
+			st.lastErr = err
+			return runRef{err: err}
+		}
+		st.resolved, st.id, st.err = true, id, err
+		st.crossCheck(stderr, summary, redact, runID)
 	}
 	return runRef{id: st.id, err: st.err}
+}
+
+// crossCheck warns, once, when --run resolved to another run than a case
+// PATCH answered.
+func (st *runUUIDState) crossCheck(stderr io.Writer, summary *importSummary, redact *playwright.Redactor, runID string) {
+	if st.warned || !st.resolved || st.err != nil || st.patchID == "" || strings.EqualFold(st.id, st.patchID) {
+		return
+	}
+	st.warned = true
+	warnf(stderr, summary, redact, "",
+		"--run %s resolved to run %s, but the server answered run %s to a case status update; each case's P-step titles are checked against the run its update answered, or run %s when it answered none",
+		runID, st.id, st.patchID, st.id)
 }
 
 // warnf records a warning in the summary and prints it. Every warning goes
@@ -1052,15 +1082,18 @@ func warnf(stderr io.Writer, summary *importSummary, redact *playwright.Redactor
 	// Each text argument is cleaned and redacted as it is, BEFORE %q or any
 	// other verb rewrites it: quoting turns " into \" and a newline into
 	// \n, and a user's --redact pattern was written for the raw text.
-	// Cleaning is the colour codes (StripANSI, as before), then every other
-	// terminal control (StripControl): a warning may quote text written in
-	// the dashboard, and it is printed to a terminal (OB-1159).
+	// Colour codes go first (StripANSI, as before), so one inside a secret
+	// cannot hide it. Every other terminal control goes AFTER redaction
+	// (StripControl, OB-1159: a warning may quote text written in the
+	// dashboard, and it is printed to a terminal): it turns line breaks into
+	// spaces, and the redactor matches line by line, so a --redact pattern
+	// anchored to a line (^…$) must see the lines as they were.
 	for i, a := range args {
 		if t, ok := a.(string); ok {
-			args[i] = redact.Apply(playwright.StripControl(playwright.StripANSI(t)))
+			args[i] = playwright.StripControl(redact.Apply(playwright.StripANSI(t)))
 		}
 	}
-	msg := redact.Apply(fmt.Sprintf(format, args...))
+	msg := playwright.StripControl(redact.Apply(fmt.Sprintf(format, args...)))
 	if code != "" {
 		msg = code + ": " + msg
 	}

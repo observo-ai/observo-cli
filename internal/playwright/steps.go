@@ -175,7 +175,7 @@ func (pl *planner) collect(steps []TestStep) {
 
 func (pl *planner) add(s *TestStep, path string) {
 	hasSteps := hasDescendantPath(s.Steps, path+".")
-	pl.plan.Occurrences = append(pl.plan.Occurrences, PreconditionOccurrence{Path: path, Title: s.Title, HasSteps: hasSteps})
+	pl.plan.Occurrences = append(pl.plan.Occurrences, PreconditionOccurrence{Path: path, Title: s.Title, HasSteps: hasSteps, Failed: s.Error != nil})
 	if hasSteps {
 		pl.groups[path] = true
 		pl.collect(s.Steps)

@@ -106,7 +106,7 @@ func TestCheckPreconditionTitles(t *testing.T) {
 	reordered := append([]PreconditionOccurrence(nil), matching...)
 	reordered[1], reordered[2] = occ("P1.1", "P1.1 Refresh session", false), occ("P1.2", "P1.2 Open sign-in", false)
 	got := CheckPreconditionTitles(reordered, checkSnapshot)
-	want := GroupMismatch{Group: "P1", First: TitleMismatch{Path: "P1.1", Title: "P1.1 Refresh session", Want: "Open sign-in"}}
+	want := GroupMismatch{Group: "P1", First: TitleMismatch{Path: "P1.1", Title: "P1.1 Refresh session", Want: "Open sign-in", WantRaw: "Open sign-in"}}
 	if len(got) != 1 || got[0].Group != want.Group || got[0].First != want.First || strings.Join(got[0].StepPaths, ",") != "P1.1,P1.2" {
 		t.Errorf("reordered: %+v, want [%+v] with step paths P1.1,P1.2", got, want)
 	}
@@ -123,10 +123,18 @@ func TestCheckPreconditionTitles(t *testing.T) {
 		t.Errorf("a wrapper where the snapshot has a step: %+v", got)
 	}
 
-	// A leaf titled for a group row is compared with the group's name: the
-	// helper that failed before any of its steps ran (OB-1150).
-	if got := CheckPreconditionTitles([]PreconditionOccurrence{occ("P1", "P1 Log in", false)}, checkSnapshot); len(got) != 0 {
-		t.Errorf("a leaf at a group row with the group's name: %+v", got)
+	// A passed leaf at a group row is a mismatch, whatever its title: a step
+	// wrapped into a group of the same name.
+	got = CheckPreconditionTitles([]PreconditionOccurrence{occ("P1", "P1 Log in", false)}, checkSnapshot)
+	if len(got) != 1 || !got[0].First.NotAStep || got[0].First.Want != "Log in" {
+		t.Errorf("a passed leaf at a group row: %+v", got)
+	}
+	// A failed one is the helper that failed before any of its steps ran
+	// (OB-1150), left to the server's refusal of the group path.
+	failed := occ("P1", "P1 Log in", false)
+	failed.Failed = true
+	if got := CheckPreconditionTitles([]PreconditionOccurrence{failed}, checkSnapshot); len(got) != 0 {
+		t.Errorf("a failed leaf at a group row: %+v", got)
 	}
 
 	// A group the snapshot does not have is left to the server.
