@@ -65,6 +65,10 @@ type StepPlan struct {
 	// Warnings are failures the plan could not give to any step, for the
 	// import report. They carry no short code; the caller prefixes it.
 	Warnings []string
+	// DroppedGroupSteps counts occurrences not sent because their path is a
+	// step group in this test: the planner's side of what the server
+	// reports as a group path (precondition_steps_unknown).
+	DroppedGroupSteps int
 }
 
 // IsUserStep reports whether a step is the user's own `test.step`.
@@ -170,7 +174,9 @@ func (pl *planner) add(s *TestStep, path string) {
 	if hasDescendantPath(s.Steps, path+".") {
 		pl.groups[path] = true
 		pl.collect(s.Steps)
-		if s.Error != nil && !hasFailedDescendantPath(s.Steps, path+".") {
+		// Any failed P-step below counts, a P2 helper called from P1 too:
+		// that failure is reported on a step that is sent.
+		if s.Error != nil && !hasFailedDescendantPath(s.Steps, "P") {
 			pl.plan.Warnings = append(pl.plan.Warnings, fmt.Sprintf(
 				"step group %s failed outside its steps, so none of its steps is marked failed: %s",
 				path, firstLine(s.Error.Message)))
@@ -180,7 +186,7 @@ func (pl *planner) add(s *TestStep, path string) {
 	r := resultOf(s)
 	if at, dup := pl.seen[path]; dup {
 		if prev := &pl.plan.Precondition[at]; prev.Status != "failed" && r.Status == "failed" {
-			prev.Status, prev.Comment = r.Status, r.Comment
+			prev.StepResult = r
 		}
 	} else {
 		pl.seen[path] = len(pl.plan.Precondition)
@@ -238,10 +244,13 @@ func (pl *planner) finish() StepPlan {
 			kept = append(kept, p)
 			continue
 		}
+		pl.plan.DroppedGroupSteps++
 		if p.Status == "failed" {
+			// The title goes in raw, not %q: the import redacts the warning,
+			// and a --redact pattern is written for the text as it was.
 			pl.plan.Warnings = append(pl.plan.Warnings, fmt.Sprintf(
-				"%s is a step group in this test (steps under it are reported), so its failed step %q is not sent: %s",
-				p.Path, p.Title, firstLine(p.Comment)))
+				"%s is a step group in this test (steps under it are reported), so its failed step '%s' is not sent: %s",
+				p.Path, StripANSI(p.Title), firstLine(p.Comment)))
 		}
 	}
 	pl.plan.Precondition = kept

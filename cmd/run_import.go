@@ -337,17 +337,30 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 		// step (an error caught in user code: test.step(…).catch(…)) or end
 		// blocked with one (a timeout hit inside the step). The steps are
 		// sent as they were, so the step record stays true, and the case
-		// verdict is written again afterwards when a failed step was
-		// written under a verdict that is not failed. With no such step
-		// the requests are the same as before.
+		// verdict is written again after them when a step write may have
+		// moved it:
+		//   - a failed step (main or shared) under a verdict that is not
+		//     failed;
+		//   - main steps that were all passed under a verdict that is not
+		//     passed: a server older than OB-1143 promotes the case to
+		//     passed, unconditionally, once every step is passed (a test
+		//     that failed in an expect after its last step).
+		// A step counts once its PATCH was sent, whatever the client saw:
+		// a timeout or a 5xx can come after the server committed. A failed
+		// test with a failed step needs neither, so its requests are the
+		// v0.12.2 ones.
 		//
 		// A skipped test sends no step status: Playwright writes a step
 		// with no error for a step that ran before test.skip() and for a
 		// test.step.skip(), and either would import as passed.
-		reassert := false
+		var mainSent, mainFailedSent, failedSent bool
 		if !riExtractOnly && status != "skipped" {
 			for _, step := range plan.Main {
 				if !riDryRun {
+					mainSent = true
+					if step.Status == "failed" {
+						mainFailedSent, failedSent = true, true
+					}
 					if err := client.UpdateRunCaseStep(ctx, api.UpdateRunCaseStepRequest{
 						RunID:     runID,
 						ShortCode: code,
@@ -364,23 +377,23 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 					// JSON before promoting a real import. (Same pattern
 					// applies to AttachmentsOK below.)
 					summary.StepsPatched++
-					if step.Status == "failed" && status != "failed" {
-						reassert = true
-					}
 				} else {
 					fmt.Fprintf(stderr, "would PATCH %s step %d status=%s\n", code, step.Index, step.Status)
 				}
 			}
 			for _, step := range plan.Precondition {
 				if importPreconditionStep(ctx, client, stderr, runID, code, step, redact, &summary, &pSteps) &&
-					step.Status == "failed" && status != "failed" {
-					reassert = true
+					step.Status == "failed" {
+					failedSent = true
 				}
 			}
 			for _, w := range plan.Warnings {
 				warnf(stderr, &summary, redact, code, "%s", w)
 			}
+			summary.PreconditionStepsUnknown += plan.DroppedGroupSteps
 		}
+		reassert := (failedSent && status != "failed") ||
+			(mainSent && !mainFailedSent && status != "passed")
 		if reassert {
 			if err := client.EnsureAndUpdateRunCase(ctx, runID, code, status, ""); err != nil {
 				fmt.Fprintf(stderr, "%s: PATCH case status after its steps: %v\n", code, err)
@@ -731,7 +744,7 @@ func importPreconditionStep(
 	redact *playwright.Redactor,
 	summary *importSummary,
 	st *preconditionStepState,
-) (wrote bool) {
+) (sent bool) {
 	if riDryRun {
 		fmt.Fprintf(stderr, "would PATCH %s step %s status=%s\n", code, step.Path, step.Status)
 		return false
@@ -751,6 +764,8 @@ func importPreconditionStep(
 		summary.PreconditionStepsPatched++
 		return true
 	}
+	// From here on the request was sent and refused, or its answer lost: it
+	// counts as sent, since a timeout or a 5xx can follow a commit.
 	switch api.ClassifyPreconditionStepError(err) {
 	case api.PreconditionStepErrUnknownPath:
 		summary.PreconditionStepsUnknown++
@@ -763,7 +778,7 @@ func importPreconditionStep(
 			// Its steps may well be titled P1.1 …; they just never ran.
 			warnf(stderr, summary, redact, code, "step group %s failed before any of its steps ran, so none of them is marked failed: %s",
 				step.Path, playwright.FirstLine(step.Comment))
-			return false
+			return true
 		}
 		warnf(stderr, summary, redact, code, "step %q: %s is a step group, whose status comes from its steps; title its steps %s.1, %s.2 … to report them; skipped",
 			step.Title, step.Path, step.Path, step.Path)
@@ -773,7 +788,7 @@ func importPreconditionStep(
 	default:
 		fmt.Fprintf(stderr, "%s step %s: PATCH: %v\n", code, step.Path, err)
 	}
-	return false
+	return true
 }
 
 // warnf records a warning in the summary and prints it. Every warning goes
@@ -782,6 +797,14 @@ func importPreconditionStep(
 // secret. The short code is put in front after redaction, so a redacted
 // warning still says which case it is about. code "" means no prefix.
 func warnf(stderr io.Writer, summary *importSummary, redact *playwright.Redactor, code, format string, args ...any) {
+	// Each text argument is cleaned and redacted as it is, BEFORE %q or any
+	// other verb rewrites it: quoting turns " into \" and a newline into
+	// \n, and a user's --redact pattern was written for the raw text.
+	for i, a := range args {
+		if t, ok := a.(string); ok {
+			args[i] = redact.Apply(playwright.StripANSI(t))
+		}
+	}
 	msg := redact.Apply(fmt.Sprintf(format, args...))
 	if code != "" {
 		msg = code + ": " + msg

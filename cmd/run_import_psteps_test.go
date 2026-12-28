@@ -472,6 +472,13 @@ type verdictServer struct {
 	mu      sync.Mutex
 	verdict map[string]string
 	calls   []string
+	// preOB1143 models the older server: once every one of totalSteps main
+	// steps is passed, the case is promoted to passed unconditionally.
+	preOB1143  bool
+	totalSteps int
+	steps      map[string]string
+	// lostAnswer: a failed step is committed, but the client gets a 409.
+	lostAnswer bool
 }
 
 func (v *verdictServer) handler() http.Handler {
@@ -496,9 +503,26 @@ func (v *verdictServer) handler() http.Handler {
 			if st == "failed" {
 				v.verdict[code] = "failed"
 			}
+			if v.steps == nil {
+				v.steps = map[string]string{}
+			}
+			v.steps[parts[2]] = st
+			if v.preOB1143 && len(v.steps) == v.totalSteps {
+				all := true
+				for _, x := range v.steps {
+					all = all && x == "passed"
+				}
+				if all {
+					v.verdict[code] = "passed"
+				}
+			}
 		}
+		lost := v.lostAnswer && st == "failed" && len(parts) == 3
 		v.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
+		if lost {
+			w.WriteHeader(http.StatusConflict)
+		}
 		_, _ = w.Write([]byte("{}"))
 	})
 }
@@ -512,7 +536,12 @@ func oneSpecResults(code, status, steps string) string {
 
 func importVerdict(t *testing.T, results string) (*verdictServer, map[string]any) {
 	t.Helper()
-	v := &verdictServer{verdict: map[string]string{}}
+	return importVerdictWith(t, &verdictServer{}, results)
+}
+
+func importVerdictWith(t *testing.T, v *verdictServer, results string) (*verdictServer, map[string]any) {
+	t.Helper()
+	v.verdict = map[string]string{}
 	srv := httptest.NewServer(v.handler())
 	defer srv.Close()
 	summary, _ := runImportAgainst(t, srv.URL, results)
@@ -593,7 +622,7 @@ func TestRunImport_E2E_WarningsAreRedacted(t *testing.T) {
 	summary, stderr := runImportAgainst(t, srv.URL, oneSpecResults("OB-7", "passed",
 		`{"title": "P9 login with token=abc123"}`))
 	warnings, _ := summary["warnings"].([]any)
-	if len(warnings) != 1 || warnings[0] != "OB-7: <redacted by observo>" {
+	if len(warnings) != 1 || warnings[0] != `OB-7: step "<redacted by observo>": the run case has no precondition step P9; skipped` {
 		t.Errorf("warnings = %v", warnings)
 	}
 	if strings.Contains(stderr, "abc123") {
@@ -614,5 +643,72 @@ func TestRunImport_E2E_SiblingSubPathMakesAGroup(t *testing.T) {
 	warnings, _ := summary["warnings"].([]any)
 	if len(warnings) != 1 || !strings.Contains(warnings[0].(string), "P1 is a step group in this test") {
 		t.Errorf("warnings = %v", warnings)
+	}
+}
+
+// Round 3 #1: on a server older than OB-1143, all steps passing promotes the
+// case to passed whatever it was. A test that failed after its last step
+// (an expect, an afterEach) keeps failed; one that timed out keeps blocked.
+func TestRunImport_E2E_OldServerAllPassedPromotionDoesNotOverrideTheVerdict(t *testing.T) {
+	for status, want := range map[string]string{"failed": "failed", "timedOut": "blocked"} {
+		v, _ := importVerdictWith(t, &verdictServer{preOB1143: true, totalSteps: 2},
+			oneSpecResults("OB-7", status, `{"title": "Open"}, {"title": "Submit"}`))
+		if got := v.verdict["OB-7"]; got != want {
+			t.Errorf("%s: verdict = %q, want %q; calls:\n%s", status, got, want, strings.Join(v.calls, "\n"))
+		}
+	}
+}
+
+// Round 3 #6: a failed step that the server committed while the client saw an
+// error still moved the verdict, so the verdict is written again.
+func TestRunImport_E2E_FailedStepWithALostAnswerStillReassertsTheVerdict(t *testing.T) {
+	v, _ := importVerdictWith(t, &verdictServer{lostAnswer: true},
+		oneSpecResults("OB-7", "passed", `{"title": "Probe", "error": {"message": "caught"}}, {"title": "After"}`))
+	if got := v.verdict["OB-7"]; got != "passed" {
+		t.Errorf("verdict = %q, want passed; calls:\n%s", got, strings.Join(v.calls, "\n"))
+	}
+}
+
+// Round 3 #5: a --redact pattern written for the raw title still matches,
+// although the warning quotes the title.
+func TestRunImport_E2E_UserRedactPatternMatchesTheRawTitle(t *testing.T) {
+	ms := &mockServer{}
+	srv := httptest.NewServer(ms.handler(t, func(c mockCall) (int, any) {
+		if strings.Contains(c.Path, "/steps/P9") {
+			return http.StatusNotFound, grpcErr(5, "precondition step not found in this run case")
+		}
+		return http.StatusOK, map[string]any{}
+	}))
+	defer srv.Close()
+	resetRunImportFlags()
+	resetRootFlags()
+	dir := t.TempDir()
+	resultsPath := filepath.Join(dir, "results.json")
+	_ = os.WriteFile(resultsPath, []byte(oneSpecResults("OB-7", "passed",
+		`{"title": "P9 login {\"sessionId\":\"abc123\"}"}`)), 0o644)
+	var stdout, stderr bytes.Buffer
+	rootCmd.SetOut(&stdout)
+	rootCmd.SetErr(&stderr)
+	rootCmd.SetArgs([]string{"--api-key", "k", "--base-url", srv.URL, "--json",
+		"run", "import", "--run", "RUN-42", "--project", "p", "--results-json", resultsPath,
+		"--redact", `"sessionId":"`, dir})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stdout.String()+stderr.String(), "abc123") {
+		t.Errorf("session value leaked:\n%s\n%s", stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "redacted by observo") {
+		t.Errorf("no redacted warning: %s", stdout.String())
+	}
+}
+
+// Round 3 #4: a group-path step the planner drops counts like one the server
+// refuses.
+func TestRunImport_E2E_PlannerGroupDropCountsAsUnknown(t *testing.T) {
+	_, summary := importVerdict(t, oneSpecResults("OB-7", "passed",
+		`{"title": "P1 Login", "error": {"message": "x"}}, {"title": "P1.2 Refresh token"}`))
+	if summary["precondition_steps_unknown"] != float64(1) {
+		t.Errorf("precondition_steps_unknown = %v, want 1", summary["precondition_steps_unknown"])
 	}
 }

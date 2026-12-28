@@ -350,3 +350,32 @@ func TestPlanSteps_SiblingSubPathMakesAGroupInEitherOrder(t *testing.T) {
 		}
 	}
 }
+
+// Round 3 #2/#3: a group whose error came from an unrelated P-step it called
+// (and that is sent as failed) is not warned about.
+func TestPlanSteps_GroupFailureCarriedByAnUnrelatedPathIsNoWarning(t *testing.T) {
+	plan := PlanSteps([]TestStep{
+		failed(step("P1 Login", step("P1.1 Open"), failed(step("P2 Seed"), "seed failed")), "seed failed"),
+	})
+	if len(plan.Warnings) != 0 {
+		t.Errorf("warnings: %v", plan.Warnings)
+	}
+	var got []string
+	for _, p := range plan.Precondition {
+		got = append(got, p.Path+" "+p.Status)
+	}
+	if want := []string{"P1.1 passed", "P2 failed"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v want %v", got, want)
+	}
+}
+
+// Round 3 #7: a merged duplicate carries the failing occurrence's title too.
+func TestPlanSteps_MergedDuplicateKeepsTheFailingTitle(t *testing.T) {
+	plan := PlanSteps([]TestStep{
+		step("P1.2 Refresh (setup)"),
+		failed(step("P1.2 Refresh (retry)"), "boom"),
+	})
+	if plan.Precondition[0].Title != "P1.2 Refresh (retry)" || plan.Precondition[0].Status != "failed" {
+		t.Errorf("%+v", plan.Precondition[0])
+	}
+}
