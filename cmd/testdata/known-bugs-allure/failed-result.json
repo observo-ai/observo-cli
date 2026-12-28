@@ -1,0 +1,15 @@
+{
+  "name": "deposit is credited",
+  "fullName": "api.pd.DepositTest.credited",
+  "status": "failed",
+  "labels": [
+    {"name": "testClass", "value": "api.pd.DepositTest"},
+    {"name": "testMethod", "value": "credited"},
+    {"name": "tag", "value": "observo:PD-201"}
+  ],
+  "links": [
+    {"name": "PD-742", "type": "issue", "url": "https://acme.atlassian.net/browse/PD-742"},
+    {"name": "design doc", "type": "custom", "url": "https://docs.acme.io/deposits"},
+    {"name": "PD-201", "type": "tms"}
+  ]
+}

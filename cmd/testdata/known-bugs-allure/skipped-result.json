@@ -1,0 +1,14 @@
+{
+  "name": "withdrawal limits",
+  "fullName": "api.pd.WithdrawalTest.limits",
+  "status": "skipped",
+  "labels": [
+    {"name": "testClass", "value": "api.pd.WithdrawalTest"},
+    {"name": "testMethod", "value": "limits"},
+    {"name": "tag", "value": "observo:PD-202"}
+  ],
+  "links": [
+    {"name": "limits regression", "type": "link", "url": "https://acme.atlassian.net/browse/pd-750"},
+    {"name": "upstream", "type": "link", "url": "https://github.com/acme/pd/issues/12"}
+  ]
+}

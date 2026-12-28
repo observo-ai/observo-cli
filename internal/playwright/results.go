@@ -60,6 +60,15 @@ type Test struct {
 	//   flaky      = passed on a retry after at least one fail
 	//   skipped    = test.skip() / fixture skip
 	Status string `json:"status,omitempty"`
+	// Annotations are `test.info().annotations` / `{ annotation: … }`, e.g.
+	// `{ type: 'issue', description: 'PD-742' }` (OB-1163).
+	Annotations []Annotation `json:"annotations,omitempty"`
+}
+
+// Annotation is one Playwright test annotation. Description is optional.
+type Annotation struct {
+	Type        string `json:"type"`
+	Description string `json:"description,omitempty"`
 }
 
 // TestResult is one attempt of a test on one project. `results[len-1]`
@@ -76,6 +85,9 @@ type TestResult struct {
 	Steps       []TestStep     `json:"steps,omitempty"`
 	Stdout      []OutputChunk  `json:"stdout,omitempty"`
 	Stderr      []OutputChunk  `json:"stderr,omitempty"`
+	// Annotations added while this attempt ran (Playwright 1.52+ reports
+	// them per result as well as per test).
+	Annotations []Annotation `json:"annotations,omitempty"`
 }
 
 // PWAttachment is the JSON reporter's view of an attachment the test
