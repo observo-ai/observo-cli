@@ -71,14 +71,36 @@ type updateRunCaseBody struct {
 // e.g. a reporter writing the top-level failure reason when a test dies with no
 // per-step error to attach. Empty comment is omitted (preserves any existing).
 func (c *Client) UpdateRunCase(ctx context.Context, runID, shortCode, status, comment string) error {
+	_, err := c.UpdateRunCaseRef(ctx, runID, shortCode, status, comment)
+	return err
+}
+
+// RunCaseRef is the part of the server's run-case record a caller needs to
+// address the row itself rather than (run, short code): its id.
+type RunCaseRef struct {
+	ID string `json:"id"`
+}
+
+type updateRunCaseResponse struct {
+	RunCase RunCaseRef `json:"run_case"`
+}
+
+// UpdateRunCaseRef is UpdateRunCase that also returns the run case the PATCH
+// wrote. The id is what run-case-scoped writes such as LinkJiraIssue take
+// (OB-1163); reading it from this response costs no extra call.
+func (c *Client) UpdateRunCaseRef(ctx context.Context, runID, shortCode, status, comment string) (RunCaseRef, error) {
 	if runID == "" || shortCode == "" {
-		return errors.New("UpdateRunCase: run_id and short_code required")
+		return RunCaseRef{}, errors.New("UpdateRunCase: run_id and short_code required")
 	}
 	if !IsValidCaseStatus(status) {
-		return fmt.Errorf("UpdateRunCase: invalid status %q (allowed: passed, failed, skipped, blocked)", status)
+		return RunCaseRef{}, fmt.Errorf("UpdateRunCase: invalid status %q (allowed: passed, failed, skipped, blocked)", status)
 	}
 	path := "/api/runs/" + url.PathEscape(runID) + "/cases/" + url.PathEscape(shortCode)
-	return c.DoJSON(ctx, "PATCH", path, updateRunCaseBody{Status: status, Comment: comment}, nil)
+	var out updateRunCaseResponse
+	if err := c.DoJSON(ctx, "PATCH", path, updateRunCaseBody{Status: status, Comment: comment}, &out); err != nil {
+		return RunCaseRef{}, err
+	}
+	return out.RunCase, nil
 }
 
 // EnsureAndUpdateRunCase PATCHes a run-case status by short code.
@@ -101,13 +123,20 @@ func (c *Client) UpdateRunCase(ctx context.Context, runID, shortCode, status, co
 // pre-attach cases via the dashboard, MCP, or a run create with a plan
 // that includes them.
 func (c *Client) EnsureAndUpdateRunCase(ctx context.Context, runID, shortCode, status, comment string) error {
-	err := c.UpdateRunCase(ctx, runID, shortCode, status, comment)
+	_, err := c.EnsureAndUpdateRunCaseRef(ctx, runID, shortCode, status, comment)
+	return err
+}
+
+// EnsureAndUpdateRunCaseRef is EnsureAndUpdateRunCase returning the run case
+// written (see UpdateRunCaseRef).
+func (c *Client) EnsureAndUpdateRunCaseRef(ctx context.Context, runID, shortCode, status, comment string) (RunCaseRef, error) {
+	ref, err := c.UpdateRunCaseRef(ctx, runID, shortCode, status, comment)
 	var herr *HTTPError
 	if errors.As(err, &herr) && herr.StatusCode == 404 {
-		return fmt.Errorf("case %s not attached to run %s — pre-attach via dashboard/MCP/plan first (CLI batch_add deferred until server-side fix): %w",
+		return RunCaseRef{}, fmt.Errorf("case %s not attached to run %s — pre-attach via dashboard/MCP/plan first (CLI batch_add deferred until server-side fix): %w",
 			shortCode, runID, err)
 	}
-	return err
+	return ref, err
 }
 
 // UpdateRunCaseStepRequest mirrors the server's per-step PATCH body.

@@ -1,0 +1,13 @@
+{
+  "name": "wallet is created",
+  "fullName": "api.pd.WalletTest.created",
+  "status": "passed",
+  "labels": [
+    {"name": "testClass", "value": "api.pd.WalletTest"},
+    {"name": "testMethod", "value": "created"},
+    {"name": "tag", "value": "observo:PD-203"}
+  ],
+  "links": [
+    {"name": "PD-742", "type": "issue", "url": "https://acme.atlassian.net/browse/PD-742"}
+  ]
+}

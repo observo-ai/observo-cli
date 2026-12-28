@@ -277,6 +277,22 @@ observo jvm stub --cases PD-201,PD-202 --out src/test/kotlin/api/pd --framework 
 observo jvm push --from allure-results --plan REGR-MAIN-CI --project PD
 ```
 
+### Known bugs on failed and skipped tests
+
+If a test already names its bug — `@Issue("PD-742")`, or a `@Link` to a Jira
+issue — `push` attaches that bug to the test's run case when the test **failed,
+broke or was skipped**, so the run report shows the known cause next to the
+result. It is shown only: the run case keeps the status the test reported. A
+passed test gets nothing, re-pushing the same run attaches nothing twice, and a
+link that is not a Jira issue (a doc, a GitHub issue) is ignored. It needs
+`--project` and the project's Jira integration; the issue must be on that Jira
+site. A refusal warns and the push carries on. The summary counts them as
+`bugs`.
+
+Playwright tests get the same through `run import`: an annotation
+`{ type: 'issue', description: 'PD-742' }` (a key or a Jira issue URL) on a
+failed, skipped or timed-out test.
+
 `import` is a **dev-machine operation** — it produces a diff someone has to
 commit. Under `CI=true` it refuses `--apply` unless `--allow-ci` is also given.
 

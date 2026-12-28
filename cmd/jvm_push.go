@@ -12,6 +12,7 @@ import (
 	"github.com/observo-ai/observo-cli/internal/api"
 	"github.com/observo-ai/observo-cli/internal/config"
 	"github.com/observo-ai/observo-cli/internal/jvm"
+	"github.com/observo-ai/observo-cli/internal/knownbugs"
 	"github.com/observo-ai/observo-cli/internal/output"
 	"github.com/observo-ai/observo-cli/internal/state"
 
@@ -49,6 +50,12 @@ HTTP-traffic evidence (method·path·status) is extracted from allure-okhttp3
 attachments in --from and attached per case as http-evidence.json, stamped
 with the push time. FAIL/SKIP are never reported as PASS.
 
+Known bugs: a FAILED or SKIPPED test's Allure @Issue("PD-742") and @Link to a
+Jira issue are attached to its run case as the known cause (needs a project
+and the project's Jira integration). They are shown on the run case only — the
+status is what the test reported. A passed test gets none, and re-pushing the
+same run attaches nothing twice. Links that are not Jira issues are ignored.
+
 Examples:
   ./gradlew test
   observo jvm push --from build/allure-results --testng-results build/testng-results.xml --run RUN-42
@@ -76,6 +83,8 @@ type pushSummary struct {
 	CasesUpdated  int    `json:"cases_updated"`
 	CasesSkipped  int    `json:"cases_skipped"` // untracked or no result
 	EvidenceCases int    `json:"evidence_cases"`
+	BugsAttached  int    `json:"bugs_attached"`
+	BugsAlready   int    `json:"bugs_already_linked"`
 	Errors        int    `json:"errors"`
 	DryRun        bool   `json:"dry_run,omitempty"`
 }
@@ -133,6 +142,8 @@ func jvmPushExec(cmd *cobra.Command, args []string) error {
 	stderr := cmd.ErrOrStderr()
 	summary := pushSummary{Run: runID, Project: project, DryRun: jpDryRun}
 	capturedAt := time.Now().UTC().Format(time.RFC3339)
+	var bugs knownBugTally
+	warnedNoProject := false
 
 	for _, e := range m.Entries {
 		if !e.Tracked() {
@@ -152,16 +163,37 @@ func jvmPushExec(cmd *cobra.Command, args []string) error {
 			continue
 		}
 
+		var runCase api.RunCaseRef
 		if jpDryRun {
 			fmt.Fprintf(stderr, "would set %s = %s\n", *e.Code, status)
 			summary.CasesUpdated++
 		} else {
-			if err := client.EnsureAndUpdateRunCase(ctx, runID, *e.Code, status, ""); err != nil {
+			rc, err := client.EnsureAndUpdateRunCaseRef(ctx, runID, *e.Code, status, "")
+			if err != nil {
 				fmt.Fprintf(stderr, "%s: set status: %v\n", *e.Code, err)
 				summary.Errors++
 				continue
 			}
+			runCase = rc
 			summary.CasesUpdated++
+		}
+
+		// Known bugs (OB-1163): only where the result is one a bug can
+		// explain, and only after the status write, which is what names
+		// the run case to attach them to.
+		if found := knownbugs.FromReferences(e.References); len(found) > 0 && knownbugs.Explains(status) {
+			switch {
+			case project == "":
+				if !warnedNoProject {
+					fmt.Fprintln(stderr, "warn: known bugs not attached — attaching needs a project (pass --project)")
+					warnedNoProject = true
+				}
+			case !jpDryRun && runCase.ID == "":
+				fmt.Fprintf(stderr, "warn: %s: the server did not return the run case, so its known bugs were not attached\n", *e.Code)
+				summary.Errors++
+			default:
+				attachKnownBugs(ctx, client, stderr, project, runCase.ID, *e.Code, found, jpDryRun, &bugs)
+			}
 		}
 
 		// Per-case HTTP-traffic evidence.
@@ -180,6 +212,9 @@ func jvmPushExec(cmd *cobra.Command, args []string) error {
 			summary.Errors++
 		}
 	}
+
+	summary.BugsAttached, summary.BugsAlready = bugs.Attached, bugs.AlreadyLinked
+	summary.Errors += bugs.Errors
 
 	p := output.New(cfg.JSON)
 	p.Out = cmd.OutOrStdout()
@@ -328,13 +363,15 @@ func writeTemp(name string, data []byte) (string, func(), error) {
 
 func pushSummaryToMap(s pushSummary) map[string]any {
 	return map[string]any{
-		"run":            s.Run,
-		"project":        s.Project,
-		"cases_updated":  s.CasesUpdated,
-		"cases_skipped":  s.CasesSkipped,
-		"evidence_cases": s.EvidenceCases,
-		"errors":         s.Errors,
-		"dry_run":        s.DryRun,
+		"run":                 s.Run,
+		"project":             s.Project,
+		"cases_updated":       s.CasesUpdated,
+		"cases_skipped":       s.CasesSkipped,
+		"evidence_cases":      s.EvidenceCases,
+		"bugs_attached":       s.BugsAttached,
+		"bugs_already_linked": s.BugsAlready,
+		"errors":              s.Errors,
+		"dry_run":             s.DryRun,
 	}
 }
 
@@ -343,6 +380,6 @@ func pushSummaryHuman(s pushSummary) string {
 	if s.DryRun {
 		prefix = "dry-run: would push"
 	}
-	return fmt.Sprintf("%s run=%s updated=%d skipped=%d evidence=%d errors=%d",
-		prefix, s.Run, s.CasesUpdated, s.CasesSkipped, s.EvidenceCases, s.Errors)
+	return fmt.Sprintf("%s run=%s updated=%d skipped=%d evidence=%d bugs=%d errors=%d",
+		prefix, s.Run, s.CasesUpdated, s.CasesSkipped, s.EvidenceCases, s.BugsAttached, s.Errors)
 }
