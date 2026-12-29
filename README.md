@@ -231,6 +231,37 @@ export async function loginAndToken(page) {
   on. Against a server without shared-step support, the P-steps are counted
   in `precondition_steps_unsupported` with one warning, and everything else
   imports as before.
+- A path is a position, so the import checks what is at it before writing
+  (new in v0.14.0). It reads the run case's precondition steps and compares
+  each P-step's title, without its path and separator, with the step's
+  action (its expected result when the action is empty), and a group
+  wrapper's title with the group's name. Both sides are normalised as the
+  QA toolkit's generated helpers write their titles: every run of
+  whitespace becomes one space, the ends are trimmed, and the text is cut
+  to 120 characters. So `P1.2 Log in`, `P1.2. Log in`, `P1.2: Log in` and
+  `P1.2:Log in` all read as `Log in`.
+- If any P-step of a top-level group (`P1` and everything under it, nested
+  groups included) does not match, or the run case has no step at its path
+  while it has the group, none of that group's statuses is sent. This is
+  what happens when a step was inserted, moved or removed in the group and
+  the test was not regenerated. Each such group is one warning naming the
+  first path that differs and both texts (redacted like every warning), and
+  its skipped steps are counted in `precondition_steps_title_skipped`.
+  Other groups are sent as usual. A group the run case does not have at all
+  is left to the server, which reports each path as unknown. If the run
+  case's precondition steps cannot be read (for example, a parametrized
+  case), none of its P-steps is sent, with a warning. The read needs the
+  run's UUID: the import takes it from the server's answer to the case
+  status update, or, when `--run` is a run key and that update failed,
+  looks the key up once among the project's runs.
+- Warnings quote text written in the dashboard, so terminal control
+  sequences (escape sequences, other control characters) are removed from
+  everything a warning quotes.
+- `--no-precondition-title-check` turns the check off and sends by path
+  alone. Use it if your P-step titles differ from the step texts on
+  purpose.
+- `--dry-run` calls no API, so it cannot read the run case: it prints which
+  groups the import will check and lists every P-step as it would be sent.
 - `--no-precondition-paths` turns all of this off: every top-level step is
   numbered, whatever its title, nothing is sent by path, and the `--json`
   report has the v0.13.0 keys only (no `precondition_steps_*` or

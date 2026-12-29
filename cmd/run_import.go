@@ -34,6 +34,7 @@ var (
 	riExtractOnly bool
 	riStateFile   string
 	riNoPPaths    bool
+	riNoPTitles   bool
 )
 
 var runImportCmd = &cobra.Command{
@@ -63,6 +64,18 @@ is a group and only its steps are reported. A path the run case does
 not have is a warning, not a failure. --no-precondition-paths turns
 this off and numbers every top-level step, as v0.12.2 did: use it if
 your step titles start with P<number> for another reason.
+
+A path is a position, and the step at it changes when the group is edited.
+So before it sends them, the import reads the run case's precondition steps
+and compares each P-step title (without its 'P1.2 ', 'P1.2. ' or 'P1.2:'
+prefix) with the step's action, or a group's name. Both sides are
+normalised the way the QA toolkit writes them: whitespace collapsed,
+trimmed, cut to 120 characters. If any P-step of a top-level group (P1 and
+everything under it) does not match, none of that group's statuses is sent,
+and a warning names the path and both texts
+(precondition_steps_title_skipped). --no-precondition-title-check sends by
+path alone: use it if your P-step titles differ from the step texts on
+purpose.
 
 Known bugs: an annotation { type: 'issue', description: 'PD-742' } (a Jira
 key or issue URL) on a failed, skipped or timed-out test is attached to its
@@ -107,6 +120,7 @@ func init() {
 	f.BoolVar(&riExtractOnly, "extract-only", false, "skip case/step PATCHes and raw artifact uploads; only extract trace + errors into console.json / network.json / failure.json and upload those (for runs that already have a live writeback reporter handling status)")
 	f.StringVar(&riStateFile, "state-file", state.DefaultPath, "where to read project/run from when flags are unset")
 	f.BoolVar(&riNoPPaths, "no-precondition-paths", false, "do not read 'P1.2 …' step titles as shared-step paths: number every top-level step as v0.12.2 did, and send nothing by path (use this if your step titles start with P<number> for another reason)")
+	f.BoolVar(&riNoPTitles, "no-precondition-title-check", false, "send P-step statuses by path alone, without first checking each title against the run case's precondition steps (use this if your P-step titles differ from the step texts on purpose)")
 }
 
 // importSummary is the JSON shape `--json` mode emits — picked up by CI
@@ -135,6 +149,11 @@ type importSummary struct {
 	PreconditionStepsUnknown int `json:"precondition_steps_unknown"`
 	// P-steps not sent because the server predates P-steps.
 	PreconditionStepsUnsupported int `json:"precondition_steps_unsupported"`
+	// OB-1159: P-steps not sent by the title check: a P-step of their
+	// top-level group does not match the run case's snapshot, or the
+	// snapshot could not be read to check it. Counted in --dry-run too, where
+	// it stays 0 because the snapshot is not read.
+	PreconditionStepsTitleSkipped int `json:"precondition_steps_title_skipped"`
 	// Warnings is everything the import skipped and the user should look at.
 	Warnings []string `json:"warnings"`
 }
@@ -251,6 +270,7 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 	stderr := cmd.ErrOrStderr()
 	ctx := context.Background()
 	var pSteps preconditionStepState
+	var runUUID runUUIDState
 	var bugTally knownBugTally
 	var pendingBugs pendingBugs
 	extractOnlyBugs := false
@@ -308,6 +328,9 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 		}
 		summary.ResolvedCases++
 		status := playwright.MapStatus(final.Status)
+		// The run UUID the case PATCH answered (OB-1159): the snapshot read
+		// takes a run UUID only, while every write here takes --run as given.
+		caseRunID := ""
 
 		// PATCH case status first so subsequent attachment uploads can
 		// scope to a run-case row that the server now knows about.
@@ -329,6 +352,7 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 				// case already attached and reject is on something else.
 				// No status was written, so no known bug is recorded.
 			} else {
+				caseRunID = rc.RunID
 				// Known bugs (OB-1163): attached after the walk, on the
 				// status the run case ends at (two specs can share a code).
 				pendingBugs.record(code, rc.ID, status, knownbugs.FromAnnotations(specAnnotations(spec, final)))
@@ -411,7 +435,13 @@ func runImportExec(cmd *cobra.Command, args []string) error {
 					fmt.Fprintf(stderr, "would PATCH %s step %d status=%s\n", code, step.Index, step.Status)
 				}
 			}
-			for _, step := range plan.Precondition {
+			precondition := plan.Precondition
+			if len(precondition) > 0 && !riNoPTitles {
+				precondition = checkPreconditionTitles(ctx, client, stderr, func() runRef {
+					return runUUID.forCase(ctx, client, stderr, &summary, redact, projectID, runID, caseRunID)
+				}, code, plan, redact, &summary, &pSteps)
+			}
+			for _, step := range precondition {
 				if importPreconditionStep(ctx, client, stderr, runID, code, step, redact, &summary, &pSteps) &&
 					step.Status == "failed" {
 					failedSent = true
@@ -754,15 +784,16 @@ func summaryToMap(s importSummary) map[string]any {
 		"bugs_err":            s.BugsErr,
 		"dry_run":             s.DryRun,
 
-		"precondition_steps_patched":     s.PreconditionStepsPatched,
-		"precondition_steps_unknown":     s.PreconditionStepsUnknown,
-		"precondition_steps_unsupported": s.PreconditionStepsUnsupported,
-		"warnings":                       warningsOrEmpty(s.Warnings),
+		"precondition_steps_patched":       s.PreconditionStepsPatched,
+		"precondition_steps_unknown":       s.PreconditionStepsUnknown,
+		"precondition_steps_unsupported":   s.PreconditionStepsUnsupported,
+		"precondition_steps_title_skipped": s.PreconditionStepsTitleSkipped,
+		"warnings":                         warningsOrEmpty(s.Warnings),
 	}
 	if riNoPPaths {
 		// --no-precondition-paths is the pre-OB-1150 behaviour, report
 		// included: v0.13.0's keys, known-bug counters and all.
-		for _, k := range []string{"precondition_steps_patched", "precondition_steps_unknown", "precondition_steps_unsupported", "warnings"} {
+		for _, k := range []string{"precondition_steps_patched", "precondition_steps_unknown", "precondition_steps_unsupported", "precondition_steps_title_skipped", "warnings"} {
 			delete(m, k)
 		}
 	}
@@ -789,7 +820,11 @@ func summaryHuman(s importSummary) string {
 	// Appended only when there is something to say, so the line an import
 	// without P-steps prints is the one it printed before OB-1150.
 	if s.PreconditionStepsPatched > 0 || len(s.Warnings) > 0 {
-		line += fmt.Sprintf(" p_steps=%d warnings=%d", s.PreconditionStepsPatched, len(s.Warnings))
+		line += fmt.Sprintf(" p_steps=%d", s.PreconditionStepsPatched)
+		if s.PreconditionStepsTitleSkipped > 0 {
+			line += fmt.Sprintf(" p_steps_title_skipped=%d", s.PreconditionStepsTitleSkipped)
+		}
+		line += fmt.Sprintf(" warnings=%d", len(s.Warnings))
 	}
 	return line
 }
@@ -861,6 +896,183 @@ func importPreconditionStep(
 	return true
 }
 
+// checkPreconditionTitles returns the P-step results of one case that may be
+// sent: those of every top-level group whose P-step titles all match the run
+// case's Preconditions snapshot (OB-1159; the rules are in
+// playwright.CheckPreconditionTitles). A group with a mismatch sends none of
+// its results and is one warning, naming the first mismatched path and both
+// texts. A snapshot that cannot be read is no evidence the titles match, so
+// that case sends nothing by path.
+//
+// --dry-run calls no API, so it reads no snapshot: it says which groups the
+// import will check and lists every P-step as it would be sent.
+func checkPreconditionTitles(
+	ctx context.Context,
+	client *api.Client,
+	stderr io.Writer,
+	runOf func() runRef, // called only once a snapshot is to be read
+	code string,
+	plan playwright.StepPlan,
+	redact *playwright.Redactor,
+	summary *importSummary,
+	st *preconditionStepState,
+) []playwright.PreconditionStepResult {
+	if riDryRun {
+		var groups []string
+		seen := map[string]bool{}
+		for _, o := range plan.Occurrences {
+			if g := playwright.PreconditionGroupOf(o.Path); !seen[g] {
+				seen[g] = true
+				groups = append(groups, g)
+			}
+		}
+		fmt.Fprintf(stderr, "would check %s's P-step titles against the run case's snapshot (groups %s) and send only the groups that match\n",
+			code, strings.Join(groups, ", "))
+		return plan.Precondition
+	}
+	if st.unsupported {
+		// Nothing is sent by path to this server; the import counts them.
+		return plan.Precondition
+	}
+	run := runOf()
+	if run.err != nil {
+		summary.PreconditionStepsTitleSkipped += len(plan.Precondition)
+		warnf(stderr, summary, redact, code,
+			"--run %s is a run key, and the run UUID needed to read the run case's precondition steps (to check the P-step titles) is unknown: %s; so none of its %d P-step result(s) is sent. Pass --no-precondition-title-check to send them by path without the check",
+			summary.Run, playwright.FirstLine(run.err.Error()), len(plan.Precondition))
+		return nil
+	}
+	rows, err := client.GetRunCasePreconditionSteps(ctx, run.id, code)
+	if err != nil {
+		summary.PreconditionStepsTitleSkipped += len(plan.Precondition)
+		warnf(stderr, summary, redact, code,
+			"could not read the run case's precondition steps to check the P-step titles, so none of its %d P-step result(s) is sent: %s. Pass --no-precondition-title-check to send them by path without the check",
+			len(plan.Precondition), playwright.FirstLine(err.Error()))
+		return nil
+	}
+	snapshot := make([]playwright.SnapshotRow, 0, len(rows))
+	for _, r := range rows {
+		snapshot = append(snapshot, playwright.SnapshotRow{Path: r.Path, Kind: r.Kind, Name: r.Name, Action: r.Action, Expected: r.Expected})
+	}
+	mismatches := playwright.CheckPreconditionTitles(plan.Occurrences, snapshot)
+	if len(mismatches) == 0 {
+		return plan.Precondition
+	}
+	skip := map[string]bool{}
+	for _, m := range mismatches {
+		skip[m.Group] = true
+	}
+	inGroup := map[string]int{}
+	sendable := map[string]bool{}
+	kept := make([]playwright.PreconditionStepResult, 0, len(plan.Precondition))
+	for _, p := range plan.Precondition {
+		sendable[p.Path] = true
+		if g := playwright.PreconditionGroupOf(p.Path); skip[g] {
+			inGroup[g]++
+			continue
+		}
+		kept = append(kept, p)
+	}
+	for _, m := range mismatches {
+		summary.PreconditionStepsTitleSkipped += inGroup[m.Group]
+		f := m.First
+		var what string
+		var args []any
+		switch {
+		case f.Missing:
+			what, args = "step '%s': step group %s has no precondition step at %s in the run case", []any{playwright.StripANSI(f.Title), m.Group, f.Path}
+		case f.NotAStep:
+			what, args = "step '%s': %s is a step group in the run case ('%s'), but a step with no P-steps under it in the test", []any{playwright.StripANSI(f.Title), f.Path, f.WantRaw}
+		case f.NotAGroup:
+			what, args = "step '%s': %s is a step in the run case, but has P-steps under it in the test (the run case's step: '%s')", []any{playwright.StripANSI(f.Title), f.Path, f.WantRaw}
+		default:
+			what, args = "step %s: the test's title '%s' does not match the run case's '%s'", []any{f.Path, playwright.StripANSI(f.Title), f.WantRaw}
+		}
+		// Counted as the withheld results are: distinct step paths that
+		// would have been sent, so the two numbers cannot contradict.
+		differ := 0
+		for _, sp := range m.StepPaths {
+			if sendable[sp] {
+				differ++
+			}
+		}
+		if differ > 0 {
+			what += fmt.Sprintf("; %d of step group %s's %d P-step result(s) differ from the run case, so none of them is sent", differ, m.Group, inGroup[m.Group])
+		} else {
+			what += fmt.Sprintf("; so none of step group %s's %d P-step result(s) is sent", m.Group, inGroup[m.Group])
+		}
+		warnf(stderr, summary, redact, code,
+			what+". Regenerate the group's helper, or pass --no-precondition-title-check if the titles differ on purpose",
+			args...)
+	}
+	return kept
+}
+
+// runRef is the run UUID a snapshot read is addressed by, or why there is
+// none.
+type runRef struct {
+	id  string
+	err error
+}
+
+// runUUIDState resolves --run to the run's UUID at most once per import, and
+// only when a case needs it: GetTestRunCase takes a run UUID only, and a case
+// whose status PATCH failed (or whose answer carried no run_id) has no UUID
+// of its own. The UUID the case PATCH answered is the run its writes landed
+// in, so it wins for that case. When a resolved key and a PATCH's answer name
+// different runs, that is said once, whichever came first.
+//
+// A resolution is kept for the import when it succeeded or the key is not
+// among the project's runs. Any other failure (a timeout, a 5xx) is not: the
+// next case that needs it tries again, up to maxRunResolveTries in all.
+type runUUIDState struct {
+	resolved bool   // id or err is final
+	id       string // the resolved UUID
+	err      error  // final: api.ErrRunNotFound
+	tries    int
+	lastErr  error  // the last transient failure
+	patchID  string // the first run UUID a case PATCH answered
+	warned   bool
+}
+
+const maxRunResolveTries = 3
+
+func (st *runUUIDState) forCase(ctx context.Context, client *api.Client, stderr io.Writer, summary *importSummary, redact *playwright.Redactor, projectID, runID, caseRunID string) runRef {
+	if caseRunID != "" {
+		if st.patchID == "" {
+			st.patchID = caseRunID
+		}
+		st.crossCheck(stderr, summary, redact, runID)
+		return runRef{id: caseRunID}
+	}
+	if !st.resolved {
+		if st.tries >= maxRunResolveTries {
+			return runRef{err: st.lastErr}
+		}
+		st.tries++
+		id, err := client.ResolveRunID(ctx, projectID, runID)
+		if err != nil && !errors.Is(err, api.ErrRunNotFound) {
+			st.lastErr = err
+			return runRef{err: err}
+		}
+		st.resolved, st.id, st.err = true, id, err
+		st.crossCheck(stderr, summary, redact, runID)
+	}
+	return runRef{id: st.id, err: st.err}
+}
+
+// crossCheck warns, once, when --run resolved to another run than a case
+// PATCH answered.
+func (st *runUUIDState) crossCheck(stderr io.Writer, summary *importSummary, redact *playwright.Redactor, runID string) {
+	if st.warned || !st.resolved || st.err != nil || st.patchID == "" || strings.EqualFold(st.id, st.patchID) {
+		return
+	}
+	st.warned = true
+	warnf(stderr, summary, redact, "",
+		"--run %s resolved to run %s, but the server answered run %s to a case status update; each case's P-step titles are checked against the run its update answered, or run %s when it answered none",
+		runID, st.id, st.patchID, st.id)
+}
+
 // warnf records a warning in the summary and prints it. Every warning goes
 // through the redactor here, once, because warnings end up in CI logs and in
 // the --json report: a step title or error message quoted in one may carry a
@@ -870,12 +1082,18 @@ func warnf(stderr io.Writer, summary *importSummary, redact *playwright.Redactor
 	// Each text argument is cleaned and redacted as it is, BEFORE %q or any
 	// other verb rewrites it: quoting turns " into \" and a newline into
 	// \n, and a user's --redact pattern was written for the raw text.
+	// Colour codes go first (StripANSI, as before), so one inside a secret
+	// cannot hide it. Every other terminal control goes AFTER redaction
+	// (StripControl, OB-1159: a warning may quote text written in the
+	// dashboard, and it is printed to a terminal): it turns line breaks into
+	// spaces, and the redactor matches line by line, so a --redact pattern
+	// anchored to a line (^…$) must see the lines as they were.
 	for i, a := range args {
 		if t, ok := a.(string); ok {
-			args[i] = redact.Apply(playwright.StripANSI(t))
+			args[i] = playwright.StripControl(redact.Apply(playwright.StripANSI(t)))
 		}
 	}
-	msg := redact.Apply(fmt.Sprintf(format, args...))
+	msg := playwright.StripControl(redact.Apply(fmt.Sprintf(format, args...)))
 	if code != "" {
 		msg = code + ": " + msg
 	}

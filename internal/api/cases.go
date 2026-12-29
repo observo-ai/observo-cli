@@ -82,6 +82,9 @@ func (c *Client) UpdateRunCase(ctx context.Context, runID, shortCode, status, co
 // address the row itself rather than (run, short code): its id.
 type RunCaseRef struct {
 	ID string `json:"id"`
+	// RunID is the run's UUID (TestRunCase.run_id), whatever reference the
+	// PATCH was addressed by: GetRunCasePreconditionSteps needs it.
+	RunID string `json:"run_id"`
 }
 
 type updateRunCaseResponse struct {
@@ -277,4 +280,41 @@ func ClassifyPreconditionStepError(err error) PreconditionStepErrorKind {
 		return PreconditionStepErrUnsupported
 	}
 	return PreconditionStepErrOther
+}
+
+// RunCasePreconditionStep is one row of a run case's Preconditions snapshot
+// (the server's RunCasePreconditionStep, OB-1143): a group occurrence or a
+// shared step occurrence at a path. Only what the CLI reads is mirrored.
+type RunCasePreconditionStep struct {
+	Path string `json:"path"`
+	Kind string `json:"kind"` // "group" | "step"
+	// Name is a group's name (kind group).
+	Name string `json:"name"`
+	// Action and Expected are a step's texts (kind step), with <<param>>
+	// resolved from the run case's parameter values.
+	Action   string `json:"action"`
+	Expected string `json:"expected"`
+	Status   string `json:"status"`
+}
+
+type getRunCaseResponse struct {
+	PreconditionSteps []RunCasePreconditionStep `json:"precondition_steps"`
+}
+
+// GetRunCasePreconditionSteps reads the Preconditions snapshot of a run case:
+// GET /api/runs/{run}/cases/{code} (GetTestRunCase), field precondition_steps.
+// The server takes only a run UUID on this route, not a run key, and refuses
+// a parametrized case without an example row with InvalidArgument. A server
+// from before OB-1143 has no such field, and the gateway leaves an empty
+// list out, so both read as no rows.
+func (c *Client) GetRunCasePreconditionSteps(ctx context.Context, runID, shortCode string) ([]RunCasePreconditionStep, error) {
+	if runID == "" || shortCode == "" {
+		return nil, errors.New("GetRunCasePreconditionSteps: run_id and short_code required")
+	}
+	path := "/api/runs/" + url.PathEscape(runID) + "/cases/" + url.PathEscape(shortCode)
+	var out getRunCaseResponse
+	if err := c.DoJSON(ctx, "GET", path, nil, &out); err != nil {
+		return nil, err
+	}
+	return out.PreconditionSteps, nil
 }

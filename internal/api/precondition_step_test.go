@@ -72,3 +72,46 @@ func TestClassifyPreconditionStepError(t *testing.T) {
 		}
 	}
 }
+
+// OB-1159: the snapshot the P-step title check reads, from GetTestRunCase.
+func TestGetRunCasePreconditionSteps_ReadsTheSnapshot(t *testing.T) {
+	var gotPath, gotMethod string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotMethod = r.URL.Path, r.Method
+		_, _ = io.WriteString(w, `{"run_case":{"id":"rc-1"},"precondition_steps":[
+			{"id":"x","path":"P1","kind":"group","name":"Log in","status":"passed"},
+			{"id":"y","path":"P1.1","kind":"step","action":"Open sign-in","expected":"Form shown","status":"not_started"}]}`)
+	}))
+	defer srv.Close()
+	c, _ := New(Options{BaseURL: srv.URL, APIKey: "k", Timeout: 2 * time.Second})
+	rows, err := c.GetRunCasePreconditionSteps(context.Background(), "8f14e45f-ceea-467a-9575-ef0a0e2d3c11", "OB-7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotMethod != "GET" || gotPath != "/api/runs/8f14e45f-ceea-467a-9575-ef0a0e2d3c11/cases/OB-7" {
+		t.Errorf("method/path: %s %s", gotMethod, gotPath)
+	}
+	want := []RunCasePreconditionStep{
+		{Path: "P1", Kind: "group", Name: "Log in", Status: "passed"},
+		{Path: "P1.1", Kind: "step", Action: "Open sign-in", Expected: "Form shown", Status: "not_started"},
+	}
+	if len(rows) != 2 || rows[0] != want[0] || rows[1] != want[1] {
+		t.Errorf("rows = %+v", rows)
+	}
+}
+
+// The case PATCH answers the run's UUID, which the snapshot read needs.
+func TestUpdateRunCaseRef_ReturnsTheRunUUID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"run_case":{"id":"rc-1","run_id":"run-uuid","status":"failed"}}`)
+	}))
+	defer srv.Close()
+	c, _ := New(Options{BaseURL: srv.URL, APIKey: "k", Timeout: 2 * time.Second})
+	ref, err := c.UpdateRunCaseRef(context.Background(), "RUN-42", "OB-7", "failed", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref != (RunCaseRef{ID: "rc-1", RunID: "run-uuid"}) {
+		t.Errorf("ref = %+v", ref)
+	}
+}
