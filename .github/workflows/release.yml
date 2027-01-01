@@ -8,7 +8,11 @@
 #   - HOMEBREW_TAP_GITHUB_TOKEN: PAT (classic) with `repo` scope, used to
 #     push the formula commit to the homebrew-tap repo. GITHUB_TOKEN
 #     cannot cross repo boundaries.
-#   - NPM_TOKEN: npm "automation" token from npmjs.com → @observo-ai org.
+# npm needs no secret: the npm-publish job authenticates with npm Trusted
+# Publishing (OIDC, `id-token: write`). The trusted publisher is configured on
+# npmjs.com for @observo-ai/cli → observo-ai/observo-cli, workflow release.yml.
+# It replaced NPM_TOKEN, because npm caps a write token at 90 days and an
+# expired one left v0.12.2 and v0.13.0 unpublished (OB-1171).
 # GITHUB_TOKEN (auto) is used for the GitHub Release + GHCR push.
 
 name: Release
@@ -20,7 +24,7 @@ on:
 permissions:
   contents: write   # create release, upload assets
   packages: write   # push to GHCR
-  id-token: write   # OIDC (future use: cosign / npm provenance)
+  id-token: write   # OIDC: npm Trusted Publishing and provenance
 
 jobs:
   goreleaser:
@@ -68,8 +72,12 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           registry-url: 'https://registry.npmjs.org'
+
+      # Trusted Publishing needs npm 11.5.1 or newer; Node 22 ships npm 10.
+      - name: Upgrade npm for Trusted Publishing
+        run: npm install -g npm@^11.5.1
 
       # Derive the release version from the tag (strip the leading `v`)
       # and pin the package.json `version` field to it before publish.
@@ -84,6 +92,4 @@ jobs:
 
       - name: Publish to npm
         working-directory: npm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: npm publish --access public --provenance
